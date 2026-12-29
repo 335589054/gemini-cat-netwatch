@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini NetWatch · 网络与 Gemini 可用性监控</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22">
+            <path d="M3 17h6l3-8 5 14 4-8 2.5 2H29" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Gemini NetWatch</h1>
+          <p class="subtitle">Agent 网络环境 &amp; Gemini 连通性定时监控</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="live-pill" id="livePill" title="下次自动检测倒计时">
+          <span class="pulse-dot" id="liveDot"></span>
+          <span id="liveText">连接监控服务中...</span>
+          <span class="countdown-track"><span class="countdown-fill" id="countdownBar"></span></span>
+        </div>
+
+        <button class="btn btn-primary" id="btnCheckNow" type="button">
+          <span class="btn-icon" id="checkSpinner">↻</span>
+          <span>立即检测</span>
+        </button>
+        <button class="btn btn-secondary" id="btnTogglePause" type="button">暂停</button>
+        <button class="btn btn-warning" id="btnTestNotify" type="button" title="触发 Gemini 猫猫哈气告警对话框与提示音">
+          😾 测试猫猫哈气告警
+        </button>
+        <button class="btn btn-icon-only" id="btnTheme" type="button" title="切换深色/浅色主题">🌙</button>
+      </div>
+    </header>
+
+    <!-- Offline backend banner -->
+    <div class="backend-banner hidden" id="backendBanner">
+      ⚠️ 无法连接到本地监控服务，请确认 <code>start.bat</code> 或 <code>server.ps1</code> 正在运行。
+    </div>
+
+    <!-- Hero Row: Gemini Status + Current IP -->
+    <section class="hero-grid">
+      <!-- Gemini Status Hero -->
+      <div class="card hero-status status-checking" id="heroCard">
+        <div class="hero-status-top">
+          <div class="status-badge-wrap">
+            <div class="status-orb" id="heroOrb"></div>
+            <div>
+              <div class="eyebrow">GEMINI 环境状态</div>
+              <h2 class="hero-title" id="heroTitle">正在执行首次检测...</h2>
+            </div>
+          </div>
+          <div class="hero-meta">
+            <span class="meta-label">上次检测</span>
+            <span class="meta-value mono" id="lastCheckAt">--:--:--</span>
+          </div>
+        </div>
+
+        <p class="hero-desc" id="heroDesc">正在通过当前网络与代理通道探测 Gemini API、Gemini Web 及 Ping 节点...</p>
+
+        <div class="kpi-strip">
+          <div class="kpi-item">
+            <span class="kpi-label">Gemini API 延迟</span>
+            <span class="kpi-value mono" id="kpiApiMs">--</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">ICMP Ping</span>
+            <span class="kpi-value mono" id="kpiPingMs">--</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">近期通过率 / 门槛</span>
+            <span class="kpi-value mono" id="kpiRecentRate">--</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">会话可用率 / 告警</span>
+            <span class="kpi-value mono" id="kpiUptime">--</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Current IP & Proxy Route Card -->
+      <div class="card ip-card">
+        <div class="card-header">
+          <div>
+            <div class="eyebrow">当前出口 IP 与路由</div>
+            <h3>网络身份信息</h3>
+          </div>
+          <div class="card-header-actions">
+            <button class="btn btn-xs" id="btnCopyIp" type="button" title="复制当前出口 IP">复制 IP</button>
+            <button class="btn btn-xs" id="btnRefreshIp" type="button" title="立即重新查询出口 IP">刷新 IP</button>
+          </div>
+        </div>
+
+        <div class="ip-main-row">
+          <span class="ip-address mono" id="publicIp">获取中...</span>
+          <span class="country-chip hidden" id="countryChip">--</span>
+        </div>
+
+        <div class="ip-location" id="ipLocation">正在查询出口 IP 归属地与运营商...</div>
+
+        <div class="ip-changed-pill hidden" id="ipChangedPill">
+          ⚡ 出口 IP 已变化：<span class="mono" id="ipChangeDiff"></span>
+        </div>
+
+        <div class="route-grid">
+          <div class="route-box">
+            <span class="route-label">代理通道</span>
+            <span class="route-value mono" id="effectiveProxy">检测中...</span>
+            <span class="route-sub" id="proxySourceText">自动检测系统代理</span>
+          </div>
+          <div class="route-box">
+            <span class="route-label">本机局域网 IP</span>
+            <span class="route-value mono" id="localIp">--</span>
+            <span class="route-sub" id="tunStatusText">常规网卡</span>
+          </div>
+        </div>
+
+        <div class="sys-metrics-strip">
+          <div class="sys-metric-chip">
+            <span class="sys-metric-label">CPU</span>
+            <span class="sys-metric-val mono" id="sysCpuVal">--%</span>
+          </div>
+          <div class="sys-metric-chip">
+            <span class="sys-metric-label">GPU</span>
+            <span class="sys-metric-val mono" id="sysGpuVal">--%</span>
+          </div>
+          <div class="sys-metric-chip">
+            <span class="sys-metric-label">RAM</span>
+            <span class="sys-metric-val mono" id="sysRamVal">--%</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Probe Cards Grid -->
+    <section class="probes-grid" id="probesGrid">
+      <div class="card probe-card" data-key="geminiApi">
+        <div class="probe-head">
+          <span class="probe-name">Gemini API</span>
+          <span class="status-tag tag-idle" id="tag-geminiApi">等待</span>
+        </div>
+        <div class="probe-latency mono" id="ms-geminiApi">--</div>
+        <div class="probe-target mono">generativelanguage.googleapis.com</div>
+        <div class="probe-detail" id="detail-geminiApi">HTTPS 接口可达性</div>
+      </div>
+
+      <div class="card probe-card" data-key="geminiWeb">
+        <div class="probe-head">
+          <span class="probe-name">Gemini Web</span>
+          <span class="status-tag tag-idle" id="tag-geminiWeb">等待</span>
+        </div>
+        <div class="probe-latency mono" id="ms-geminiWeb">--</div>
+        <div class="probe-target mono">gemini.google.com</div>
+        <div class="probe-detail" id="detail-geminiWeb">网页端与地区可用性</div>
+      </div>
+
+      <div class="card probe-card" data-key="google204">
+        <div class="probe-head">
+          <span class="probe-name">Google 204</span>
+          <span class="status-tag tag-idle" id="tag-google204">等待</span>
+        </div>
+        <div class="probe-latency mono" id="ms-google204">--</div>
+        <div class="probe-target mono">www.google.com/generate_204</div>
+        <div class="probe-detail" id="detail-google204">Google 基础链路</div>
+      </div>
+
+      <div class="card probe-card" data-key="pingPrimary">
+        <div class="probe-head">
+          <span class="probe-name">主 ICMP Ping</span>
+          <span class="status-tag tag-idle" id="tag-pingPrimary">等待</span>
+        </div>
+        <div class="probe-latency mono" id="ms-pingPrimary">--</div>
+        <div class="probe-target mono" id="target-pingPrimary">8.8.8.8</div>
+        <div class="probe-detail" id="detail-pingPrimary">底层网络 RTT</div>
+      </div>
+
+      <div class="card probe-card" data-key="pingSecondary">
+        <div class="probe-head">
+          <span class="probe-name">备 ICMP Ping</span>
+          <span class="status-tag tag-idle" id="tag-pingSecondary">等待</span>
+        </div>
+        <div class="probe-latency mono" id="ms-pingSecondary">--</div>
+        <div class="probe-target mono" id="target-pingSecondary">1.1.1.1</div>
+        <div class="probe-detail" id="detail-pingSecondary">备用节点 RTT</div>
+      </div>
+    </section>
+
+    <!-- Chart Section -->
+    <section class="card chart-card">
+      <div class="card-header">
+        <div>
+          <div class="eyebrow">实时趋势</div>
+          <h3>延迟与连通性历史（最近 100 次）</h3>
+        </div>
+        <div class="chart-legend">
+          <span class="legend-item"><i class="dot dot-api"></i>Gemini API</span>
+          <span class="legend-item"><i class="dot dot-web"></i>Gemini Web</span>
+          <span class="legend-item"><i class="dot dot-ping"></i>ICMP Ping</span>
+          <span class="legend-item"><i class="dot dot-fail"></i>异常中断</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="latencyChart"></canvas>
+        <div class="chart-tooltip hidden" id="chartTooltip"></div>
+      </div>
+    </section>
+
+    <!-- Bottom Two-Column: Settings + Event Log -->
+    <section class="bottom-grid">
+      <!-- Configuration Card -->
+      <div class="card config-card">
+        <div class="card-header">
+          <div>
+            <div class="eyebrow">监控策略</div>
+            <h3>定时 Ping 与系统告警配置</h3>
+          </div>
+          <span class="save-badge hidden" id="saveBadge">已保存</span>
+        </div>
+
+        <form id="configForm" class="config-form">
+          <div class="form-row">
+            <div class="field">
+              <label for="cfgInterval">检测间隔（秒）</label>
+              <div class="interval-group">
+                <input id="cfgInterval" type="number" min="3" max="3600" value="15" />
+                <div class="preset-chips">
+                  <button type="button" class="chip" data-interval="5">5s</button>
+                  <button type="button" class="chip" data-interval="10">10s</button>
+                  <button type="button" class="chip" data-interval="15">15s</button>
+                  <button type="button" class="chip" data-interval="30">30s</button>
+                  <button type="button" class="chip" data-interval="60">60s</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="cfgTimeout">单次超时 &amp; 失败重试节奏（毫秒）</label>
+              <input id="cfgTimeout" type="number" min="1000" max="60000" step="500" value="5000" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="cfgPingHost">主 Ping 目标</label>
+              <input id="cfgPingHost" type="text" placeholder="8.8.8.8" />
+            </div>
+            <div class="field">
+              <label for="cfgSecondaryPingHost">备 Ping 目标</label>
+              <input id="cfgSecondaryPingHost" type="text" placeholder="1.1.1.1" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="cfgProxyMode">代理模式</label>
+              <select id="cfgProxyMode">
+                <option value="auto">自动跟随 Windows 系统代理</option>
+                <option value="custom">自定义 HTTP 代理</option>
+                <option value="direct">强制直连（忽略系统代理）</option>
+              </select>
+            </div>
+            <div class="field" id="customProxyField">
+              <label for="cfgCustomProxy">自定义代理地址</label>
+              <input id="cfgCustomProxy" type="text" placeholder="http://127.0.0.1:7897" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="cfgGeminiRule">Gemini 可用性判定规则</label>
+              <select id="cfgGeminiRule">
+                <option value="api_only">Gemini API 可达即可（推荐 Agent）</option>
+                <option value="both">API 与 Web 均需可达（含地区检测）</option>
+                <option value="any">API 或 Web 任一可达</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfgNotifyMode">告警提示方式</label>
+              <select id="cfgNotifyMode">
+                <option value="pet">猫猫哈气对话框 + 提示音（替换系统弹窗，推荐）</option>
+                <option value="pet_toast">猫猫哈气对话框 + Windows 通知横幅</option>
+                <option value="toast_only">仅 Windows 通知横幅</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="cfgMinPassRate">通过率告警门槛（%）</label>
+              <div class="interval-group">
+                <input id="cfgMinPassRate" type="number" min="0" max="100" step="5" value="60" />
+                <div class="preset-chips" id="passRatePresets">
+                  <button type="button" class="chip" data-rate="50">50%</button>
+                  <button type="button" class="chip" data-rate="60">60%</button>
+                  <button type="button" class="chip" data-rate="80">80%</button>
+                  <button type="button" class="chip" data-rate="100">100%(严格)</button>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgPassRateWindow">通过率统计窗口（最近 N 次）</label>
+              <input id="cfgPassRateWindow" type="number" min="1" max="50" value="5" />
+            </div>
+          </div>
+
+          <div class="rule-preview" id="passRateRulePreview">
+            当前规则：最近 5 次中最多容忍 2 次轻微波动，跌破 60% 才触发告警；失败后自动跟随超时节奏重试，恢复后弹出通知。
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle-item">
+              <input type="checkbox" id="cfgNotifyEnabled" checked />
+              <span>Gemini 不可访问时弹出猫猫哈气告警</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfgNotifyRecovery" checked />
+              <span>恢复可访问时发送恢复通知</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfgNotifyIpChange" />
+              <span>出口 IP 发生变化时提醒</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfgSoundEnabled" checked />
+              <span>告警时播放猫猫哈气与提示音</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfgBrowserNotify" />
+              <span>同时启用浏览器桌面通知</span>
+            </label>
+          </div>
+
+          <!-- Desktop Pet & Persistent Bubble Configuration -->
+          <div class="pet-config-box">
+            <div class="pet-config-head">
+              <span>🐱 Gemini 猫猫桌宠与常驻状态气泡</span>
+              <span class="pet-scale-readout mono" id="petScaleVal">100%</span>
+            </div>
+
+            <div class="toggle-grid">
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetEnabled" checked />
+                <span>启用桌面悬浮猫猫桌宠</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetBubbleEnabled" checked />
+                <span>常驻显示状态气泡</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetBubbleMinimal" />
+                <span>气泡极简模式（单行显示，连点3下打开网页）</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetAlwaysOnTop" checked />
+                <span>悬浮层始终置顶（显示在最上方）</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetEdgeCling" checked />
+                <span>靠近屏幕边缘时自动趴在边缘</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetAutoRoam" checked />
+                <span>允许猫猫闲暇时自由散步</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgPetClickSound" checked />
+                <span>单击猫猫互动播放可爱喵声</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgAutoStart" />
+                <span>开机自动启动（随 Windows 启动）</span>
+              </label>
+            </div>
+
+            <div class="pet-sub-label">常驻气泡显示项目（可自由勾选组合）：</div>
+            <div class="bubble-items-grid" id="bubbleItemsGrid">
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowCpu" checked />
+                <span>CPU 使用率</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowGpu" checked />
+                <span>GPU 使用率</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowRam" />
+                <span>内存 (RAM)</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowGemini" checked />
+                <span>Gemini 状态</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowApiMs" checked />
+                <span>API 延迟</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowPingMs" />
+                <span>ICMP Ping</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowIp" />
+                <span>出口 IP</span>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="cfgShowPassRate" />
+                <span>近期通过率</span>
+              </label>
+            </div>
+
+            <div class="scale-row">
+              <label for="cfgPetScale">桌宠尺寸缩放</label>
+              <input id="cfgPetScale" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+            </div>
+            <div class="scale-row">
+              <label for="cfgPetOpacity">猫猫透明度</label>
+              <input id="cfgPetOpacity" type="range" min="0.25" max="1.0" step="0.05" value="1.0" />
+              <span class="pet-scale-readout mono" id="petOpacityVal">100%</span>
+            </div>
+            <div class="scale-row">
+              <label for="cfgBubbleOpacity">气泡透明度</label>
+              <input id="cfgBubbleOpacity" type="range" min="0.25" max="1.0" step="0.05" value="0.94" />
+              <span class="pet-scale-readout mono" id="bubbleOpacityVal">94%</span>
+            </div>
+          </div>
+
+          <div class="form-footer">
+            <button type="submit" class="btn btn-primary" id="btnSaveConfig">保存并立即生效</button>
+            <span class="hint-text">配置自动保存至 <code>config.json</code>，实时同步到桌面猫猫，关闭网页后桌宠与托盘仍持续运行。</span>
+          </div>
+        </form>
+      </div>
+
+      <!-- Event Log Card -->
+      <div class="card log-card">
+        <div class="card-header">
+          <div>
+            <div class="eyebrow">检测日志</div>
+            <h3>告警与连通性记录</h3>
+          </div>
+          <div class="log-controls">
+            <div class="filter-tabs" id="logFilters">
+              <button type="button" class="tab active" data-filter="all">全部</button>
+              <button type="button" class="tab" data-filter="error">仅异常</button>
+              <button type="button" class="tab" data-filter="alert">告警 / IP</button>
+            </div>
+            <button type="button" class="btn btn-xs" id="btnClearHistory">清空</button>
+          </div>
+        </div>
+        <div class="log-list" id="logList">
+          <div class="log-empty">等待首次检测记录...</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- In-page toast feedback -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
