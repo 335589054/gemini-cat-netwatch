@@ -134,48 +134,77 @@
     const st = data.hasCompletedFirstCheck ? data.overallStatus : 'checking';
     heroCard.className = `card hero-status status-${st}`;
 
-    const apiProbe = probes.geminiApi;
+    const activeProf = data.activeProfile || { id: 'gemini', name: 'Gemini 服务', type: 'gemini', target: 'generativelanguage.googleapis.com' };
+    const isGeminiMode = activeProf.type === 'gemini';
+    const primaryProbe = isGeminiMode ? probes.geminiApi : (probes.activeTarget || probes.geminiApi);
     const webProbe = probes.geminiWeb;
     const pingProbe = probes.pingPrimary;
     const passInfo = data.passRateInfo || {};
     const timeoutVal = cfg.timeoutMs || 5000;
 
+    // Render Multi-IP / Target Quick Switcher
+    renderTargetProfiles(cfg.monitorProfiles || [], activeProf.id);
+
+    // Update Hero & Box Position Status
+    if ($('heroEyebrow')) {
+      $('heroEyebrow').textContent = isGeminiMode
+        ? 'GEMINI 环境状态'
+        : `自定义检测目标 · ${String(activeProf.type || 'icmp').toUpperCase()} · ${activeProf.target || ''}`;
+    }
+    if ($('kpiPrimaryLabel')) {
+      $('kpiPrimaryLabel').textContent = isGeminiMode ? 'Gemini API 延迟' : `${activeProf.name} 延迟`;
+    }
+    // Highlight current pet state row & keep offsets synced when not actively typing in them
+    const curPetState = data.petState || 'float';
+    document.querySelectorAll('#offsetTable .offset-row[data-state]').forEach((row) => {
+      const isNow = row.dataset.state === curPetState;
+      row.classList.toggle('is-current', isNow);
+      const badge = row.querySelector('.state-now');
+      if (badge) badge.classList.toggle('hidden', !isNow);
+    });
+    const activeEl = document.activeElement;
+    if (!activeEl || !activeEl.closest('#offsetTable')) {
+      syncOffsetInputs(cfg.petBubbleOffsets || {});
+    }
+
     if (!data.hasCompletedFirstCheck) {
       heroTitle.textContent = '正在执行首次检测...';
-      heroDesc.textContent = '正在并发探测 Gemini API、Gemini Web、Google 连通性及公网 IP...';
+      heroDesc.textContent = `正在探测 ${activeProf.name} (${activeProf.target}) 及网络路由...`;
       document.title = '检测中... | Gemini NetWatch';
     } else if (st === 'ok') {
-      heroTitle.textContent = 'Gemini 可正常访问';
-      heroDesc.textContent = `Gemini API 与 Web 均响应正常，Agent 网络环境健康（每 ${cfg.intervalSeconds}s 自动巡检）。`;
-      const ms = apiProbe && apiProbe.ok ? `${apiProbe.latencyMs}ms` : 'OK';
-      document.title = `🟢 ${ms} | Gemini NetWatch`;
+      heroTitle.textContent = isGeminiMode ? 'Gemini 可正常访问' : `${activeProf.name} 可正常访问`;
+      heroDesc.textContent = isGeminiMode
+        ? `Gemini API 与 Web 均响应正常，Agent 网络环境健康（每 ${cfg.intervalSeconds}s 自动巡检）。`
+        : `目标 ${activeProf.target} (${String(activeProf.type).toUpperCase()}) 响应正常，每 ${cfg.intervalSeconds}s 自动巡检。`;
+      const ms = primaryProbe && primaryProbe.ok ? `${primaryProbe.latencyMs}ms` : 'OK';
+      document.title = `🟢 ${ms} | ${activeProf.name}`;
     } else if (st === 'degraded') {
       if (passInfo.isFluctuating) {
-        heroTitle.textContent = '检测到轻微波动（重试确认中）';
+        heroTitle.textContent = `${activeProf.name} 检测到轻微波动（重试中）`;
         const reasons = [];
-        if (apiProbe && !apiProbe.ok) reasons.push(`API: ${apiProbe.error || apiProbe.statusText}`);
-        if (webProbe && !webProbe.ok) reasons.push(`Web: ${webProbe.error || webProbe.statusText}`);
+        if (primaryProbe && !primaryProbe.ok) reasons.push(`${activeProf.name}: ${primaryProbe.error || primaryProbe.statusText}`);
+        if (isGeminiMode && webProbe && !webProbe.ok) reasons.push(`Web: ${webProbe.error || webProbe.statusText}`);
         heroDesc.textContent = `${reasons.length ? reasons.join(' · ') + ' — ' : ''}近期通过率 ${passInfo.effectivePassRate ?? '--'}% 仍达到门槛 ${passInfo.minPassRatePercent ?? 60}%，暂不弹出告警；正跟随超时 (${timeoutVal}ms) 快速重试。`;
-        document.title = '🟡 波动重试 | Gemini NetWatch';
+        document.title = `🟡 波动重试 | ${activeProf.name}`;
       } else {
         heroTitle.textContent = webProbe && webProbe.regionBlocked ? 'Gemini API 可达（Web 地区受限）' : 'Gemini 部分链路异常';
         heroDesc.textContent = webProbe && webProbe.regionBlocked
-          ? `Gemini API 正常 (${apiProbe ? apiProbe.latencyMs : '--'}ms)，但当前节点 IP 地区访问 Gemini Web 受限。`
+          ? `Gemini API 正常 (${primaryProbe ? primaryProbe.latencyMs : '--'}ms)，但当前节点 IP 地区访问 Gemini Web 受限。`
           : 'Gemini API 可达，但 Gemini Web 或 Google 204 响应异常，建议关注节点稳定性。';
         document.title = '🟡 部分异常 | Gemini NetWatch';
       }
     } else {
-      heroTitle.textContent = 'Gemini 无法访问！';
+      heroTitle.textContent = `${activeProf.name} 无法访问！`;
       const reasons = [];
-      if (apiProbe && !apiProbe.ok) reasons.push(`API: ${apiProbe.error || apiProbe.statusText}`);
-      if (webProbe && !webProbe.ok) reasons.push(`Web: ${webProbe.error || webProbe.statusText}`);
-      if (webProbe && webProbe.regionBlocked) reasons.push('Web: 节点地区不支持');
+      if (primaryProbe && !primaryProbe.ok) reasons.push(`${activeProf.name}: ${primaryProbe.error || primaryProbe.statusText}`);
+      if (isGeminiMode && webProbe && !webProbe.ok) reasons.push(`Web: ${webProbe.error || webProbe.statusText}`);
+      if (isGeminiMode && webProbe && webProbe.regionBlocked) reasons.push('Web: 节点地区不支持');
       heroDesc.textContent = (reasons.length ? reasons.join(' · ') : '目标节点不可达') + ` — 近期通过率 ${passInfo.effectivePassRate ?? 0}% 低于门槛 ${passInfo.minPassRatePercent ?? 60}%，正跟随超时 (${timeoutVal}ms) 持续重试（不重复提醒），恢复后将弹出通知。`;
-      document.title = '🔴 Gemini 无法访问! | Gemini NetWatch';
+      document.title = `🔴 无法访问 | ${activeProf.name}`;
     }
 
     $('lastCheckAt').textContent = data.lastCheckAt || '--:--:--';
-    $('kpiApiMs').textContent = apiProbe ? (apiProbe.ok ? `${apiProbe.latencyMs} ms` : '失败') : '--';
+    $('kpiApiMs').textContent = primaryProbe ? (primaryProbe.ok ? `${primaryProbe.latencyMs} ms` : '失败') : '--';
     $('kpiPingMs').textContent = pingProbe ? (pingProbe.ok ? `${pingProbe.latencyMs} ms` : '超时') : '--';
     if (passInfo.windowSamples > 0) {
       $('kpiRecentRate').textContent = `${passInfo.effectivePassRate}% / ${passInfo.minPassRatePercent}%`;
@@ -249,8 +278,11 @@
       ? `检测到 VPN/TUN 虚拟网卡 (${localIps.length} 个接口)`
       : (localIps.length > 1 ? `共 ${localIps.length} 个活跃 IPv4 接口` : '常规物理/无线网卡');
 
-    // Individual Probe Cards
-    renderProbeCard('geminiApi', probes.geminiApi);
+    // Individual Probe Cards (dynamically reflect active target on primary card)
+    if ($('name-geminiApi')) {
+      $('name-geminiApi').textContent = isGeminiMode ? 'Gemini API' : activeProf.name;
+    }
+    renderProbeCard('geminiApi', primaryProbe, activeProf.target);
     renderProbeCard('geminiWeb', probes.geminiWeb);
     renderProbeCard('google204', probes.google204);
     renderProbeCard('pingPrimary', probes.pingPrimary, cfg.pingHost);
@@ -324,6 +356,28 @@
     `).join('');
   }
 
+  let lastRenderedProfileSig = '';
+  function renderTargetProfiles(profiles, activeId) {
+    const container = $('targetProfileChips');
+    if (!container) return;
+    const sig = activeId + '|' + profiles.map((p) => `${p.id}:${p.name}:${p.target}:${p.type}`).join(';');
+    if (sig === lastRenderedProfileSig) return;
+    lastRenderedProfileSig = sig;
+
+    container.innerHTML = profiles.map((p) => {
+      const isAct = p.id === activeId;
+      const canDel = p.id !== 'gemini';
+      const badge = p.type === 'gemini' ? 'GEMINI' : String(p.type || 'icmp').toUpperCase();
+      return `
+        <div class="target-chip ${isAct ? 'active' : ''}" data-profile-id="${escapeHtml(p.id)}" title="${escapeHtml(p.target)} (${badge})">
+          <span class="target-chip-name">${escapeHtml(p.name)}</span>
+          <span class="target-chip-type mono">${badge}</span>
+          ${canDel ? `<button type="button" class="target-chip-del" data-del-id="${escapeHtml(p.id)}" title="删除此自定义目标">×</button>` : ''}
+        </div>
+      `;
+    }).join('');
+  }
+
   function escapeHtml(str) {
     return String(str || '')
       .replace(/&/g, '&amp;')
@@ -377,11 +431,49 @@
     const bubOp = typeof cfg.petBubbleOpacity === 'number' ? cfg.petBubbleOpacity : 0.94;
     $('cfgBubbleOpacity').value = String(bubOp);
     $('bubbleOpacityVal').textContent = `${Math.round(bubOp * 100)}%`;
+    syncOffsetInputs(cfg.petBubbleOffsets || {});
 
     updatePresetHighlight();
     updatePassRatePreview();
     updateProxyFieldVisibility();
     updateBubbleItemsState();
+  }
+
+  const OFFSET_STATES = ['top', 'bottom', 'left', 'right', 'float'];
+  function syncOffsetInputs(offsets) {
+    const map = offsets || {};
+    for (const st of OFFSET_STATES) {
+      const ex = $(`off-${st}-x`);
+      const ey = $(`off-${st}-y`);
+      if (!ex || !ey) continue;
+      const entry = map[st];
+      if (entry && typeof entry.dx === 'number' && typeof entry.dy === 'number') {
+        ex.value = String(entry.dx);
+        ey.value = String(entry.dy);
+      } else {
+        ex.value = '';
+        ey.value = '';
+      }
+    }
+  }
+
+  function collectOffsetInputs() {
+    const out = {};
+    for (const st of OFFSET_STATES) {
+      const ex = $(`off-${st}-x`);
+      const ey = $(`off-${st}-y`);
+      if (!ex || !ey) continue;
+      const sx = ex.value.trim();
+      const sy = ey.value.trim();
+      if (sx !== '' && sy !== '') {
+        const dx = parseInt(sx, 10);
+        const dy = parseInt(sy, 10);
+        if (!Number.isNaN(dx) && !Number.isNaN(dy)) {
+          out[st] = { dx, dy };
+        }
+      }
+    }
+    return out;
   }
 
   function updateBubbleItemsState() {
@@ -606,10 +698,11 @@
     const p = chartPoints[idx];
     const tip = $('chartTooltip');
     tip.classList.remove('hidden');
+    const primaryTitle = p.targetName ? `${p.targetName}` : 'Gemini API';
     tip.innerHTML = `
       <div style="font-weight:700;margin-bottom:4px;">${escapeHtml(p.t)} · ${p.geminiOk ? '<span style="color:#10b981">正常</span>' : '<span style="color:#ef4444">异常</span>'}</div>
-      <div>Gemini API: <span class="mono">${p.apiMs >= 0 ? p.apiMs + ' ms' : '失败'}</span></div>
-      <div>Gemini Web: <span class="mono">${p.webMs >= 0 ? p.webMs + ' ms' : '失败'}</span></div>
+      <div>${escapeHtml(primaryTitle)}: <span class="mono">${p.apiMs >= 0 ? p.apiMs + ' ms' : '失败'}</span></div>
+      ${p.webMs >= 0 ? `<div>Gemini Web: <span class="mono">${p.webMs} ms</span></div>` : ''}
       <div>ICMP Ping: <span class="mono">${p.pingMs >= 0 ? p.pingMs + ' ms' : '超时'}</span></div>
       ${p.ip ? `<div style="margin-top:3px;color:#94a3b8;">IP: <span class="mono">${escapeHtml(p.ip)}</span></div>` : ''}
       ${p.summary ? `<div style="margin-top:3px;color:#cbd5e1;font-size:0.72rem;">${escapeHtml(p.summary)}</div>` : ''}
@@ -790,6 +883,7 @@
       petScale: parseFloat($('cfgPetScale').value) || 1.0,
       petOpacity: parseFloat($('cfgPetOpacity').value) || 1.0,
       petBubbleOpacity: parseFloat($('cfgBubbleOpacity').value) || 0.94,
+      petBubbleOffsets: collectOffsetInputs(),
       theme: document.documentElement.getAttribute('data-theme') || 'dark'
     };
 
@@ -813,6 +907,89 @@
     document.querySelectorAll('#logFilters .tab').forEach((t) => t.classList.toggle('active', t === btn));
     if (latestState) renderLogs(latestState.events || []);
   });
+
+  // Multi-IP target switcher clicks (switch or delete)
+  if ($('targetProfileChips')) {
+    $('targetProfileChips').addEventListener('click', async (e) => {
+      const delBtn = e.target.closest('.target-chip-del');
+      if (delBtn) {
+        e.stopPropagation();
+        const delId = delBtn.dataset.delId;
+        try {
+          await apiPost('/api/profiles', { action: 'delete', id: delId });
+          showToast('已删除检测目标');
+          fetchStatus();
+        } catch {
+          showToast('删除目标失败');
+        }
+        return;
+      }
+      const chip = e.target.closest('.target-chip');
+      if (!chip) return;
+      const pid = chip.dataset.profileId;
+      try {
+        await apiPost('/api/switch-profile', { id: pid });
+        showToast('已切换检测目标，正在重新探测...');
+        setTimeout(fetchStatus, 250);
+      } catch {
+        showToast('切换目标失败');
+      }
+    });
+  }
+
+  if ($('btnAddQuickTarget')) {
+    const addTarget = async () => {
+      const target = ($('quickTargetInput').value || '').trim();
+      if (!target) {
+        showToast('请输入要监控的 IP、IP:端口 或网址');
+        return;
+      }
+      const name = ($('quickTargetName').value || '').trim();
+      const type = $('quickTargetType').value || 'auto';
+      try {
+        await apiPost('/api/switch-profile', { target, name, type, useProxy: 'inherit' });
+        $('quickTargetInput').value = '';
+        $('quickTargetName').value = '';
+        showToast(`已添加并切换到 ${name || target}`);
+        setTimeout(fetchStatus, 250);
+      } catch {
+        showToast('添加检测目标失败');
+      }
+    };
+    $('btnAddQuickTarget').addEventListener('click', addTarget);
+    $('quickTargetInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); addTarget(); }
+    });
+  }
+
+  if ($('btnResetBoxPos')) {
+    $('btnResetBoxPos').addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/reset-positions', { box: 'all', state: 'all' });
+        if (res.config) syncOffsetInputs(res.config.petBubbleOffsets || {});
+        showToast('已重置全部 5 种姿态为默认位置');
+        fetchStatus();
+      } catch {
+        showToast('重置位置失败');
+      }
+    });
+  }
+
+  if ($('offsetTable')) {
+    $('offsetTable').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.offset-clear');
+      if (!btn) return;
+      const st = btn.dataset.clearState;
+      try {
+        const res = await apiPost('/api/box-offsets', { box: 'bubble', state: st, reset: true });
+        if (res.config) syncOffsetInputs(res.config.petBubbleOffsets || {});
+        showToast('已恢复该姿态为默认相对位置');
+        fetchStatus();
+      } catch {
+        showToast('恢复默认失败');
+      }
+    });
+  }
 
   // Start polling loop (1s interval so countdown and status stay ultra-fresh)
   fetchStatus();

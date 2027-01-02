@@ -1001,6 +1001,167 @@ body {
   min-width: 78px;
 }
 
+.pos-offsets-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.pos-reset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.offset-table {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.offset-row {
+  display: grid;
+  grid-template-columns: 92px 1fr 1fr auto;
+  gap: 7px;
+  align-items: center;
+}
+
+.offset-row.offset-head {
+  font-size: 0.7rem;
+  color: var(--text-soft);
+  font-weight: 600;
+  padding-bottom: 2px;
+}
+
+.offset-state-label {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.offset-row.is-current .offset-state-label {
+  color: var(--purple);
+  font-weight: 700;
+}
+
+.state-now {
+  font-style: normal;
+  font-size: 0.64rem;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.22);
+  color: var(--purple);
+}
+
+.offset-row input {
+  width: 100%;
+  padding: 4px 7px;
+  font-size: 0.76rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+}
+
+/* Multi-IP / Target Quick Switcher */
+.target-switcher {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.target-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  cursor: pointer;
+  user-select: none;
+  transition: all 0.15s;
+}
+
+.target-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.target-chip.active {
+  background: rgba(167, 139, 250, 0.18);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: var(--text);
+  font-weight: 650;
+}
+
+.target-chip-type {
+  font-size: 0.64rem;
+  opacity: 0.72;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.target-chip-del {
+  background: transparent;
+  border: none;
+  color: var(--text-soft);
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.target-chip-del:hover {
+  color: var(--down);
+}
+
+.target-add-row {
+  display: grid;
+  grid-template-columns: 1.6fr 0.9fr auto auto;
+  gap: 6px;
+}
+
+.target-add-row input,
+.target-add-row select {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.76rem;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.target-add-row input:focus,
+.target-add-row select:focus {
+  border-color: var(--purple);
+}
+
 .scale-row input[type="range"] {
   flex: 1;
   accent-color: var(--purple);

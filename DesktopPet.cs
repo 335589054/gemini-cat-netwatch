@@ -15,6 +15,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using GeminiNetWatch;
+using Microsoft.Win32;
 using WfScreen = System.Windows.Forms.Screen;
 
 namespace GeminiNetWatchPet
@@ -369,12 +370,16 @@ namespace GeminiNetWatchPet
     /// </summary>
     internal class StatusBubbleWindow : Window
     {
+        private readonly MonitorEngine _engine;
         private readonly Action _onOpenWeb;
         private readonly Action _onCheckNow;
         private readonly Action _onOpenSettings;
         private readonly Action _onHideBubble;
         private readonly Action _onToggleMinimal;
         private readonly Action _onToggleTheme;
+        private readonly Action<double, double> _onPositionSaved;
+        private readonly Action _onResetPosition;
+        private readonly Action<string> _onSwitchProfile;
 
         private readonly Border _card;
         private readonly DropShadowEffect _shadow;
@@ -387,19 +392,43 @@ namespace GeminiNetWatchPet
         private readonly Button _btnClose;
         private readonly TextBlock _headerStatus;
         private readonly Ellipse _statusDot;
+        private MenuItem _switchProfileMenu;
 
         private bool _isMinimalMode = false;
         private int _tripleClickCount = 0;
         private DateTime _lastClickAt = DateTime.MinValue;
 
-        public StatusBubbleWindow(Action onOpenWeb, Action onCheckNow, Action onOpenSettings, Action onHideBubble, Action onToggleMinimal, Action onToggleTheme)
+        // Manual drag-to-reposition state
+        private bool _mouseDown = false;
+        private bool _isDragging = false;
+        private Point _dragStartScreen;
+        private double _dragStartLeft;
+        private double _dragStartTop;
+
+        public bool IsDraggingBox { get { return _isDragging; } }
+
+        public StatusBubbleWindow(
+            MonitorEngine engine,
+            Action onOpenWeb,
+            Action onCheckNow,
+            Action onOpenSettings,
+            Action onHideBubble,
+            Action onToggleMinimal,
+            Action onToggleTheme,
+            Action<double, double> onPositionSaved,
+            Action onResetPosition,
+            Action<string> onSwitchProfile)
         {
+            _engine = engine;
             _onOpenWeb = onOpenWeb;
             _onCheckNow = onCheckNow;
             _onOpenSettings = onOpenSettings;
             _onHideBubble = onHideBubble;
             _onToggleMinimal = onToggleMinimal;
             _onToggleTheme = onToggleTheme;
+            _onPositionSaved = onPositionSaved;
+            _onResetPosition = onResetPosition;
+            _onSwitchProfile = onSwitchProfile;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -428,6 +457,7 @@ namespace GeminiNetWatchPet
                 Margin = new Thickness(8),
                 MinWidth = 196,
                 MaxWidth = 250,
+                Cursor = Cursors.SizeAll,
                 Effect = _shadow
             };
 
@@ -456,7 +486,8 @@ namespace GeminiNetWatchPet
                 Foreground = PetUiHelpers.BrushFromHex("#E9D5FF"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             Grid.SetColumn(_headerStatus, 1);
             _headGrid.Children.Add(_headerStatus);
@@ -499,7 +530,11 @@ namespace GeminiNetWatchPet
 
             _card.Child = rootStack;
             _card.MouseLeftButtonDown += OnCardMouseLeftDown;
+            _card.MouseMove += OnCardMouseMove;
+            _card.MouseLeftButtonUp += OnCardMouseLeftUp;
+            _card.LostMouseCapture += delegate { if (_mouseDown) FinishCardDrag(false); };
             _card.ContextMenu = BuildBubbleContextMenu();
+            _card.ContextMenuOpening += delegate { RefreshProfileSubmenu(); };
             Content = _card;
 
             SourceInitialized += delegate { PetWin32.ApplyToolWindowStyle(this, true); };
@@ -508,19 +543,25 @@ namespace GeminiNetWatchPet
         private ContextMenu BuildBubbleContextMenu()
         {
             var cm = new ContextMenu();
+            _switchProfileMenu = new MenuItem { Header = "🎯 切换检测目标 / IP" };
+            var mResetCurPos = new MenuItem { Header = "📍 重置当前姿态气泡相对位置（恢复默认）" };
+            mResetCurPos.Click += delegate { if (_onResetPosition != null) _onResetPosition(); };
             var mMin = new MenuItem { Header = "✨ 切换极简 / 标准气泡模式" };
             mMin.Click += delegate { if (_onToggleMinimal != null) _onToggleMinimal(); };
             var mTheme = new MenuItem { Header = "🌗 切换日间 / 夜间主题（同步网页）" };
             mTheme.Click += delegate { if (_onToggleTheme != null) _onToggleTheme(); };
             var mWeb = new MenuItem { Header = "🌐 打开检测详情网页" };
             mWeb.Click += delegate { if (_onOpenWeb != null) _onOpenWeb(); };
-            var mChk = new MenuItem { Header = "🔍 立即检测 Gemini" };
+            var mChk = new MenuItem { Header = "🔍 立即检测当前目标" };
             mChk.Click += delegate { if (_onCheckNow != null) _onCheckNow(); };
-            var mSet = new MenuItem { Header = "⚙️ 桌宠与气泡设置..." };
+            var mSet = new MenuItem { Header = "⚙️ 桌宠、IP 与气泡设置..." };
             mSet.Click += delegate { if (_onOpenSettings != null) _onOpenSettings(); };
             var mHide = new MenuItem { Header = "🙈 隐藏常驻气泡" };
             mHide.Click += delegate { if (_onHideBubble != null) _onHideBubble(); };
 
+            cm.Items.Add(_switchProfileMenu);
+            cm.Items.Add(mResetCurPos);
+            cm.Items.Add(new Separator());
             cm.Items.Add(mMin);
             cm.Items.Add(mTheme);
             cm.Items.Add(new Separator());
@@ -532,26 +573,106 @@ namespace GeminiNetWatchPet
             return cm;
         }
 
+        private void RefreshProfileSubmenu()
+        {
+            if (_switchProfileMenu == null || _engine == null) return;
+            _switchProfileMenu.Items.Clear();
+            var cfg = _engine.GetConfigSnapshot();
+            if (cfg.monitorProfiles == null) return;
+            foreach (var prof in cfg.monitorProfiles)
+            {
+                if (prof == null) continue;
+                string pid = prof.id;
+                bool isAct = pid.Equals(cfg.activeProfileId, StringComparison.OrdinalIgnoreCase);
+                string tag = prof.type == "gemini" ? "Gemini" : prof.type.ToUpperInvariant();
+                var item = new MenuItem
+                {
+                    Header = string.Format("{0}{1}  [{2}]", isAct ? "✓ " : "    ", prof.name, tag),
+                    FontWeight = isAct ? FontWeights.Bold : FontWeights.Normal
+                };
+                item.Click += delegate { if (_onSwitchProfile != null) _onSwitchProfile(pid); };
+                _switchProfileMenu.Items.Add(item);
+            }
+        }
+
         private void OnCardMouseLeftDown(object sender, MouseButtonEventArgs e)
         {
-            if (!_isMinimalMode) return;
-            DateTime now = DateTime.Now;
-            if ((now - _lastClickAt).TotalMilliseconds <= 700)
-            {
-                _tripleClickCount++;
-            }
-            else
-            {
-                _tripleClickCount = 1;
-            }
-            _lastClickAt = now;
-
-            if (_tripleClickCount >= 3)
-            {
-                _tripleClickCount = 0;
-                if (_onOpenWeb != null) _onOpenWeb();
-            }
+            if (e.ChangedButton != MouseButton.Left) return;
+            _mouseDown = true;
+            _isDragging = false;
+            _dragStartScreen = PointToScreen(e.GetPosition(this));
+            _dragStartLeft = Left;
+            _dragStartTop = Top;
+            _card.CaptureMouse();
             e.Handled = true;
+        }
+
+        private void OnCardMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_mouseDown) return;
+            Point cur = PointToScreen(e.GetPosition(this));
+            double dxPx = cur.X - _dragStartScreen.X;
+            double dyPx = cur.Y - _dragStartScreen.Y;
+            if (!_isDragging && (Math.Abs(dxPx) > 5 || Math.Abs(dyPx) > 5))
+            {
+                _isDragging = true;
+            }
+            if (_isDragging)
+            {
+                double sx = 1.0, sy = 1.0;
+                var src = PresentationSource.FromVisual(this);
+                if (src != null && src.CompositionTarget != null)
+                {
+                    sx = src.CompositionTarget.TransformToDevice.M11;
+                    sy = src.CompositionTarget.TransformToDevice.M22;
+                }
+                Left = _dragStartLeft + dxPx / sx;
+                Top = _dragStartTop + dyPx / sy;
+            }
+        }
+
+        private void OnCardMouseLeftUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_mouseDown) return;
+            FinishCardDrag(true);
+            e.Handled = true;
+        }
+
+        private void FinishCardDrag(bool allowClick)
+        {
+            bool wasDragging = _isDragging;
+            _mouseDown = false;
+            _isDragging = false;
+            if (_card.IsMouseCaptured) _card.ReleaseMouseCapture();
+
+            if (wasDragging)
+            {
+                var wa = PetUiHelpers.GetWorkAreaForPointDip(this, Left + ActualWidth / 2, Top + ActualHeight / 2);
+                double bw = ActualWidth > 10 ? ActualWidth : 200;
+                double bh = ActualHeight > 10 ? ActualHeight : 60;
+                Left = Math.Max(wa.Left + 2, Math.Min(wa.Right - bw - 2, Left));
+                Top = Math.Max(wa.Top + 2, Math.Min(wa.Bottom - bh - 2, Top));
+                if (_onPositionSaved != null) _onPositionSaved(Left, Top);
+            }
+            else if (allowClick && _isMinimalMode)
+            {
+                DateTime now = DateTime.Now;
+                if ((now - _lastClickAt).TotalMilliseconds <= 700)
+                {
+                    _tripleClickCount++;
+                }
+                else
+                {
+                    _tripleClickCount = 1;
+                }
+                _lastClickAt = now;
+
+                if (_tripleClickCount >= 3)
+                {
+                    _tripleClickCount = 0;
+                    if (_onOpenWeb != null) _onOpenWeb();
+                }
+            }
         }
 
         private static Button CreateMiniIcon(string symbol, string tip, RoutedEventHandler onClick)
@@ -593,6 +714,12 @@ namespace GeminiNetWatchPet
             string ip = Convert.ToString(snap["ip"]);
             string country = Convert.ToString(snap["country"]);
             double passRate = Convert.ToDouble(snap["passRate"]);
+            string activeTargetName = snap.ContainsKey("activeTargetName") ? Convert.ToString(snap["activeTargetName"]) : "Gemini 服务";
+            string activeTargetType = snap.ContainsKey("activeTargetType") ? Convert.ToString(snap["activeTargetType"]) : "gemini";
+            string activeTargetAddr = snap.ContainsKey("activeTargetAddress") ? Convert.ToString(snap["activeTargetAddress"]) : "";
+            bool isGeminiMode = (activeTargetType == "gemini");
+            string shortTargetCaption = isGeminiMode ? "Gemini" : (activeTargetName.Length > 10 ? activeTargetAddr : activeTargetName);
+            if (shortTargetCaption.Length > 12) shortTargetCaption = shortTargetCaption.Substring(0, 12);
 
             // Theme-aware colors
             string cardBg = isLight ? "#F2FFFFFF" : "#EC11182C";
@@ -613,7 +740,7 @@ namespace GeminiNetWatchPet
             string borderHex = isLight ? "#99A78BFA" : "#88A78BFA";
             string statusLabel = "检测中...";
             string shortStatus = "检测中";
-            if (status == "ok") { dotHex = okCol; borderHex = isLight ? "#888B5CF6" : "#77A78BFA"; statusLabel = "Gemini 正常"; shortStatus = "正常"; }
+            if (status == "ok") { dotHex = okCol; borderHex = isLight ? "#888B5CF6" : "#77A78BFA"; statusLabel = isGeminiMode ? "Gemini 正常" : (shortTargetCaption + " 正常"); shortStatus = "正常"; }
             else if (status == "degraded") { dotHex = warnCol; borderHex = "#AAF59E0B"; statusLabel = retrying ? "波动重试中" : "部分异常"; shortStatus = retrying ? "重试中" : "波动"; }
             else if (status == "down") { dotHex = errCol; borderHex = "#CCEF4444"; statusLabel = "无法访问!"; shortStatus = "离线"; }
             else if (status == "paused") { dotHex = mutedText; borderHex = isLight ? "#8894A3B8" : "#6694A3B8"; statusLabel = "已暂停监控"; shortStatus = "暂停"; }
@@ -631,11 +758,11 @@ namespace GeminiNetWatchPet
                 _minimalRow.Visibility = Visibility.Visible;
 
                 _card.MinWidth = 0;
-                _card.MaxWidth = 680;
+                _card.MaxWidth = 720;
                 _card.Padding = new Thickness(10, 6, 10, 5);
                 _card.CornerRadius = new CornerRadius(12);
                 _card.Cursor = Cursors.Hand;
-                _card.ToolTip = "连点 3 下打开检测详情网页 · 右键打开菜单";
+                _card.ToolTip = "拖动可保存当前姿态（上/下/左/右/悬浮）相对位置 · 连点 3 下打开网页 · 右键菜单";
 
                 _minimalRow.Children.Clear();
                 int count = 0;
@@ -673,13 +800,13 @@ namespace GeminiNetWatchPet
                 }
                 if (cfg.petBubbleShowGemini)
                 {
-                    addCell(shortStatus, "Gemini", dotHex, true);
+                    addCell(shortStatus, shortTargetCaption, dotHex, true);
                 }
                 if (cfg.petBubbleShowApiMs)
                 {
                     string apiText = apiMs >= 0 ? (apiMs + "ms") : (status == "checking" ? "--" : "超时");
                     string apiCol = apiMs >= 0 ? (apiMs > 1200 ? warnCol : okCol) : errCol;
-                    addCell(apiText, "API延迟", apiCol, false);
+                    addCell(apiText, isGeminiMode ? "API延迟" : "目标延迟", apiCol, false);
                 }
                 if (cfg.petBubbleShowPingMs)
                 {
@@ -715,11 +842,11 @@ namespace GeminiNetWatchPet
             _card.MaxWidth = 250;
             _card.Padding = new Thickness(11, 9, 11, 9);
             _card.CornerRadius = new CornerRadius(14);
-            _card.Cursor = Cursors.Arrow;
-            _card.ToolTip = null;
+            _card.Cursor = Cursors.SizeAll;
+            _card.ToolTip = "拖动气泡可保存当前姿态（上/下/左/右/悬浮）的相对位置（右键可重置默认）";
 
             _statusDot.Fill = PetUiHelpers.BrushFromHex(dotHex);
-            _headerStatus.Text = checking ? "Gemini 探测中..." : "Gemini 猫猫";
+            _headerStatus.Text = checking ? "探测中..." : (isGeminiMode ? "Gemini 猫猫" : activeTargetName);
             _headerStatus.Foreground = PetUiHelpers.BrushFromHex(headerText);
             _btnCheck.Foreground = PetUiHelpers.BrushFromHex(mutedText);
             _btnSet.Foreground = PetUiHelpers.BrushFromHex(mutedText);
@@ -757,7 +884,7 @@ namespace GeminiNetWatchPet
             {
                 string apiText = apiMs >= 0 ? (apiMs + " ms") : (status == "checking" ? "--" : "不可达");
                 string apiCol = apiMs >= 0 ? (apiMs > 1200 ? warnCol : okCol) : errCol;
-                _rowsPanel.Children.Add(BuildKvRow("API 延迟", apiText, apiCol, mutedText));
+                _rowsPanel.Children.Add(BuildKvRow(isGeminiMode ? "API 延迟" : "目标延迟", apiText, apiCol, mutedText));
                 visibleCount++;
             }
             if (cfg.petBubbleShowPingMs)
@@ -953,6 +1080,8 @@ namespace GeminiNetWatchPet
         private readonly Action _onOpenWeb;
         private readonly Action _onRetryNow;
         private readonly Action _onDismiss;
+        private readonly Action<double, double> _onPositionSaved;
+        private readonly Action _onResetPosition;
 
         private string _lastAlertLevel = "info";
         private string _lastAlertTitle = "";
@@ -960,13 +1089,22 @@ namespace GeminiNetWatchPet
         private string _lastAlertTime = "";
         private string _lastChatMsg = "";
 
-        public bool IsAlertMode { get; private set; }
+        private bool _mouseDown = false;
+        private bool _isDragging = false;
+        private Point _dragStartScreen;
+        private double _dragStartLeft;
+        private double _dragStartTop;
 
-        public CatDialogWindow(Action onOpenWeb, Action onRetryNow, Action onDismiss)
+        public bool IsAlertMode { get; private set; }
+        public bool IsDraggingBox { get { return _isDragging; } }
+
+        public CatDialogWindow(Action onOpenWeb, Action onRetryNow, Action onDismiss, Action<double, double> onPositionSaved, Action onResetPosition)
         {
             _onOpenWeb = onOpenWeb;
             _onRetryNow = onRetryNow;
             _onDismiss = onDismiss;
+            _onPositionSaved = onPositionSaved;
+            _onResetPosition = onResetPosition;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -1050,9 +1188,77 @@ namespace GeminiNetWatchPet
             stack.Children.Add(_buttonRow);
 
             _card.Child = stack;
+            _card.Cursor = Cursors.SizeAll;
+            _card.ToolTip = "拖动对话框可保存当前姿态的相对位置（右键可恢复默认）";
+            _card.MouseLeftButtonDown += OnDialogMouseDown;
+            _card.MouseMove += OnDialogMouseMove;
+            _card.MouseLeftButtonUp += OnDialogMouseUp;
+            _card.LostMouseCapture += delegate { if (_mouseDown) FinishDialogDrag(); };
+            var dMenu = new ContextMenu();
+            var mResetDlg = new MenuItem { Header = "📍 恢复当前姿态对话框默认位置" };
+            mResetDlg.Click += delegate { if (_onResetPosition != null) _onResetPosition(); };
+            dMenu.Items.Add(mResetDlg);
+            _card.ContextMenu = dMenu;
             Content = _card;
 
             SourceInitialized += delegate { PetWin32.ApplyToolWindowStyle(this, true); };
+        }
+
+        private void OnDialogMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Left) return;
+            _mouseDown = true;
+            _isDragging = false;
+            _dragStartScreen = PointToScreen(e.GetPosition(this));
+            _dragStartLeft = Left;
+            _dragStartTop = Top;
+            _card.CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void OnDialogMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_mouseDown) return;
+            Point cur = PointToScreen(e.GetPosition(this));
+            double dxPx = cur.X - _dragStartScreen.X;
+            double dyPx = cur.Y - _dragStartScreen.Y;
+            if (!_isDragging && (Math.Abs(dxPx) > 5 || Math.Abs(dyPx) > 5)) _isDragging = true;
+            if (_isDragging)
+            {
+                double sx = 1.0, sy = 1.0;
+                var src = PresentationSource.FromVisual(this);
+                if (src != null && src.CompositionTarget != null)
+                {
+                    sx = src.CompositionTarget.TransformToDevice.M11;
+                    sy = src.CompositionTarget.TransformToDevice.M22;
+                }
+                Left = _dragStartLeft + dxPx / sx;
+                Top = _dragStartTop + dyPx / sy;
+            }
+        }
+
+        private void OnDialogMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_mouseDown) return;
+            FinishDialogDrag();
+            e.Handled = true;
+        }
+
+        private void FinishDialogDrag()
+        {
+            bool wasDragging = _isDragging;
+            _mouseDown = false;
+            _isDragging = false;
+            if (_card.IsMouseCaptured) _card.ReleaseMouseCapture();
+            if (wasDragging)
+            {
+                var wa = PetUiHelpers.GetWorkAreaForPointDip(this, Left + ActualWidth / 2, Top + ActualHeight / 2);
+                double dw = ActualWidth > 10 ? ActualWidth : 260;
+                double dh = ActualHeight > 10 ? ActualHeight : 80;
+                Left = Math.Max(wa.Left + 2, Math.Min(wa.Right - dw - 2, Left));
+                Top = Math.Max(wa.Top + 2, Math.Min(wa.Bottom - dh - 2, Top));
+                if (_onPositionSaved != null) _onPositionSaved(Left, Top);
+            }
         }
 
         public void ApplyTheme(bool isLight, double bubbleOpacity)
@@ -1226,10 +1432,26 @@ namespace GeminiNetWatchPet
         private TextBlock _lblPetOpacityVal;
         private Slider _sldBubbleOpacity;
         private TextBlock _lblBubbleOpacityVal;
+        private ComboBox _cmbTargetProfile;
+        private TextBox _txtQuickIp;
+        private TextBox _txtQuickName;
+        private readonly Dictionary<string, TextBox> _offDxBoxes = new Dictionary<string, TextBox>();
+        private readonly Dictionary<string, TextBox> _offDyBoxes = new Dictionary<string, TextBox>();
+        private readonly string _currentStateKey;
 
-        public PetSettingsWindow(MonitorEngine engine, string iconPath, Action onOpenWeb, Action onTestHiss, Action<double, double, double> onLivePreview)
+        private static readonly string[][] PosStates = new string[][]
+        {
+            new string[] { "top",    "上贴边" },
+            new string[] { "bottom", "下贴边" },
+            new string[] { "left",   "左贴边" },
+            new string[] { "right",  "右贴边" },
+            new string[] { "float",  "悬浮"   }
+        };
+
+        public PetSettingsWindow(MonitorEngine engine, string iconPath, string currentStateKey, Action onOpenWeb, Action onTestHiss, Action<double, double, double> onLivePreview)
         {
             _engine = engine;
+            _currentStateKey = string.IsNullOrEmpty(currentStateKey) ? "float" : currentStateKey;
             _onOpenWeb = onOpenWeb;
             _onTestHiss = onTestHiss;
             _onLivePreview = onLivePreview;
@@ -1241,7 +1463,8 @@ namespace GeminiNetWatchPet
             _origBubbleOpacity = cfg.petBubbleOpacity;
 
             Title = "Gemini 猫猫桌宠设置";
-            Width = 450;
+            Width = 470;
+            MaxHeight = Math.Max(520, SystemParameters.WorkArea.Height - 50);
             SizeToContent = SizeToContent.Height;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -1253,7 +1476,12 @@ namespace GeminiNetWatchPet
                 try { Icon = new BitmapImage(new Uri(iconPath, UriKind.Absolute)); } catch { }
             }
 
-            Content = BuildUi(cfg);
+            Content = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = BuildUi(cfg)
+            };
             Closed += delegate
             {
                 if (!_saved && _onLivePreview != null)
@@ -1287,6 +1515,82 @@ namespace GeminiNetWatchPet
                 Foreground = PetUiHelpers.BrushFromHex(subCol),
                 Margin = new Thickness(0, 0, 0, 10)
             });
+
+            // Section 0: Multi-IP / Target Switcher
+            var secNet = CreateSection("🎯 网络检测目标 / 手动切换 IP");
+            var profileRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            profileRow.Children.Add(new TextBlock
+            {
+                Text = "当前目标：",
+                Foreground = PetUiHelpers.BrushFromHex(bodyCol),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            });
+            _cmbTargetProfile = new ComboBox
+            {
+                FontSize = 12,
+                Foreground = Brushes.Black
+            };
+            PopulateProfileCombo(cfg);
+            profileRow.Children.Add(_cmbTargetProfile);
+            secNet.Children.Add(profileRow);
+
+            var quickGrid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _txtQuickIp = new TextBox
+            {
+                Text = "",
+                ToolTip = "输入任意 IP（如 1.1.1.1）、IP:端口（如 192.168.1.1:80）或网址（https://...）",
+                FontSize = 11.8,
+                Padding = new Thickness(6, 4, 6, 4),
+                Margin = new Thickness(0, 0, 6, 0),
+                Background = PetUiHelpers.BrushFromHex(_isLight ? "#F8FAFC" : "#0D1324"),
+                Foreground = PetUiHelpers.BrushFromHex(_isLight ? "#0F172A" : "#F1F5F9"),
+                BorderBrush = PetUiHelpers.BrushFromHex(_isLight ? "#CBD5E1" : "#334155")
+            };
+            Grid.SetColumn(_txtQuickIp, 0);
+            quickGrid.Children.Add(_txtQuickIp);
+
+            _txtQuickName = new TextBox
+            {
+                Text = "",
+                ToolTip = "可选别名（留空则直接用 IP 显示）",
+                FontSize = 11.8,
+                Padding = new Thickness(6, 4, 6, 4),
+                Margin = new Thickness(0, 0, 6, 0),
+                Background = PetUiHelpers.BrushFromHex(_isLight ? "#F8FAFC" : "#0D1324"),
+                Foreground = PetUiHelpers.BrushFromHex(_isLight ? "#0F172A" : "#F1F5F9"),
+                BorderBrush = PetUiHelpers.BrushFromHex(_isLight ? "#CBD5E1" : "#334155")
+            };
+            Grid.SetColumn(_txtQuickName, 1);
+            quickGrid.Children.Add(_txtQuickName);
+
+            var btnAddIp = PetUiHelpers.CreatePillButton("＋ 添加并切换", "#7C3AED", "#FFFFFF", "#A78BFA", delegate
+            {
+                string raw = (_txtQuickIp.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(raw)) return;
+                string alias = (_txtQuickName.Text ?? "").Trim();
+                var updated = _engine.AddOrUpdateProfile("", alias, raw, "auto", "inherit", true);
+                _txtQuickIp.Text = "";
+                _txtQuickName.Text = "";
+                PopulateProfileCombo(updated);
+            });
+            Grid.SetColumn(btnAddIp, 2);
+            quickGrid.Children.Add(btnAddIp);
+
+            secNet.Children.Add(new TextBlock
+            {
+                Text = "快速新增 IP / IP:端口 / 网址（左填地址，右填可选别名，自动识别 ICMP/TCP/HTTP）：",
+                Foreground = PetUiHelpers.BrushFromHex(subCol),
+                FontSize = 10.5,
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            secNet.Children.Add(quickGrid);
+            outer.Children.Add(WrapCard(secNet));
 
             // Section 1: Persistent Status Bubble
             var sec1 = CreateSection("💬 常驻状态气泡配置");
@@ -1322,6 +1626,118 @@ namespace GeminiNetWatchPet
             PlaceCell(itemGrid, _chkShowIp, 3, 0);
             PlaceCell(itemGrid, _chkShowPassRate, 3, 1);
             sec1.Children.Add(itemGrid);
+
+            // Per-state relative offset configuration (top / bottom / left / right / float)
+            var posHead = new DockPanel { Margin = new Thickness(0, 8, 0, 4) };
+            var btnResetAllPos = PetUiHelpers.CreatePillButton(
+                "📍 全部恢复默认",
+                _isLight ? "#E2E8F0" : "#1E293B",
+                _isLight ? "#334155" : "#CBD5E1",
+                _isLight ? "#CBD5E1" : "#475569",
+                delegate
+                {
+                    foreach (var pair in PosStates)
+                    {
+                        string k = pair[0];
+                        if (_offDxBoxes.ContainsKey(k)) _offDxBoxes[k].Text = "";
+                        if (_offDyBoxes.ContainsKey(k)) _offDyBoxes[k].Text = "";
+                    }
+                    _engine.ResetBoxPositions("all", "all");
+                }
+            );
+            DockPanel.SetDock(btnResetAllPos, Dock.Right);
+            posHead.Children.Add(btnResetAllPos);
+            posHead.Children.Add(new TextBlock
+            {
+                Text = "各姿态气泡相对位置（留空=默认，也可桌面直接拖动）：",
+                Foreground = PetUiHelpers.BrushFromHex(subCol),
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            sec1.Children.Add(posHead);
+
+            var posGrid = new Grid { Margin = new Thickness(4, 2, 0, 2) };
+            posGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(90) });
+            posGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            posGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            posGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            posGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            PlaceCell(posGrid, new TextBlock { Text = "姿态", FontSize = 10.5, Foreground = PetUiHelpers.BrushFromHex(subCol), Margin = new Thickness(0, 0, 0, 3) }, 0, 0);
+            PlaceCell(posGrid, new TextBlock { Text = "X 偏移 (px)", FontSize = 10.5, Foreground = PetUiHelpers.BrushFromHex(subCol), Margin = new Thickness(0, 0, 0, 3) }, 0, 1);
+            PlaceCell(posGrid, new TextBlock { Text = "Y 偏移 (px)", FontSize = 10.5, Foreground = PetUiHelpers.BrushFromHex(subCol), Margin = new Thickness(0, 0, 0, 3) }, 0, 2);
+
+            _offDxBoxes.Clear();
+            _offDyBoxes.Clear();
+            for (int i = 0; i < PosStates.Length; i++)
+            {
+                string stKey = PosStates[i][0];
+                string stTitle = PosStates[i][1];
+                bool isCur = stKey.Equals(_currentStateKey, StringComparison.OrdinalIgnoreCase);
+                RelativeOffset curOff = null;
+                if (cfg.petBubbleOffsets != null) cfg.petBubbleOffsets.TryGetValue(stKey, out curOff);
+
+                posGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                int rowIdx = i + 1;
+
+                var lbl = new TextBlock
+                {
+                    Text = isCur ? ("● " + stTitle) : ("   " + stTitle),
+                    Foreground = PetUiHelpers.BrushFromHex(isCur ? (_isLight ? "#7C3AED" : "#C4B5FD") : bodyCol),
+                    FontWeight = isCur ? FontWeights.Bold : FontWeights.Normal,
+                    FontSize = 11.5,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                PlaceCell(posGrid, lbl, rowIdx, 0);
+
+                var tbX = new TextBox
+                {
+                    Text = curOff != null ? curOff.dx.ToString() : "",
+                    ToolTip = "相对猫猫左上角的水平偏移像素（留空使用默认）",
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11.5,
+                    Padding = new Thickness(5, 2.5, 5, 2.5),
+                    Margin = new Thickness(0, 2, 6, 2),
+                    Background = PetUiHelpers.BrushFromHex(_isLight ? "#F8FAFC" : "#0D1324"),
+                    Foreground = PetUiHelpers.BrushFromHex(_isLight ? "#0F172A" : "#F1F5F9"),
+                    BorderBrush = PetUiHelpers.BrushFromHex(_isLight ? "#CBD5E1" : "#334155")
+                };
+                var tbY = new TextBox
+                {
+                    Text = curOff != null ? curOff.dy.ToString() : "",
+                    ToolTip = "相对猫猫左上角的垂直偏移像素（留空使用默认）",
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11.5,
+                    Padding = new Thickness(5, 2.5, 5, 2.5),
+                    Margin = new Thickness(0, 2, 6, 2),
+                    Background = PetUiHelpers.BrushFromHex(_isLight ? "#F8FAFC" : "#0D1324"),
+                    Foreground = PetUiHelpers.BrushFromHex(_isLight ? "#0F172A" : "#F1F5F9"),
+                    BorderBrush = PetUiHelpers.BrushFromHex(_isLight ? "#CBD5E1" : "#334155")
+                };
+                _offDxBoxes[stKey] = tbX;
+                _offDyBoxes[stKey] = tbY;
+                PlaceCell(posGrid, tbX, rowIdx, 1);
+                PlaceCell(posGrid, tbY, rowIdx, 2);
+
+                string capturedKey = stKey;
+                var btnClr = PetUiHelpers.CreatePillButton(
+                    "默认",
+                    _isLight ? "#E2E8F0" : "#1E293B",
+                    _isLight ? "#475569" : "#94A3B8",
+                    _isLight ? "#CBD5E1" : "#334155",
+                    delegate
+                    {
+                        _offDxBoxes[capturedKey].Text = "";
+                        _offDyBoxes[capturedKey].Text = "";
+                    }
+                );
+                btnClr.FontSize = 10.5;
+                btnClr.Padding = new Thickness(7, 2, 7, 2);
+                btnClr.Margin = new Thickness(0, 2, 0, 2);
+                PlaceCell(posGrid, btnClr, rowIdx, 3);
+            }
+            sec1.Children.Add(posGrid);
+
             outer.Children.Add(WrapCard(sec1));
 
             // Section 2: Appearance, Theme & Opacity
@@ -1549,6 +1965,28 @@ namespace GeminiNetWatchPet
             g.Children.Add(el);
         }
 
+        private void PopulateProfileCombo(MonitorConfig cfg)
+        {
+            if (_cmbTargetProfile == null) return;
+            _cmbTargetProfile.Items.Clear();
+            if (cfg.monitorProfiles == null) return;
+            ComboBoxItem selItem = null;
+            foreach (var p in cfg.monitorProfiles)
+            {
+                if (p == null) continue;
+                var item = new ComboBoxItem
+                {
+                    Content = string.Format("{0}  —  {1} [{2}]", p.name, p.target, p.type.ToUpperInvariant()),
+                    Tag = p.id,
+                    Foreground = Brushes.Black
+                };
+                _cmbTargetProfile.Items.Add(item);
+                if (p.id.Equals(cfg.activeProfileId, StringComparison.OrdinalIgnoreCase)) selItem = item;
+            }
+            if (selItem != null) _cmbTargetProfile.SelectedItem = selItem;
+            else if (_cmbTargetProfile.Items.Count > 0) _cmbTargetProfile.SelectedIndex = 0;
+        }
+
         private void SaveSettings()
         {
             string mode = "pet";
@@ -1556,6 +1994,12 @@ namespace GeminiNetWatchPet
             else if (_radModeToastOnly.IsChecked == true) mode = "toast_only";
 
             string themeVal = (_radThemeLight.IsChecked == true) ? "light" : "dark";
+            string selectedProfileId = null;
+            var selProf = _cmbTargetProfile != null ? (_cmbTargetProfile.SelectedItem as ComboBoxItem) : null;
+            if (selProf != null && selProf.Tag != null) selectedProfileId = selProf.Tag.ToString();
+
+            var prevCfg = _engine.GetConfigSnapshot();
+            bool profileChanged = !string.IsNullOrEmpty(selectedProfileId) && !selectedProfileId.Equals(prevCfg.activeProfileId, StringComparison.OrdinalIgnoreCase);
 
             var patch = new Dictionary<string, object>();
             patch["petBubbleEnabled"] = (_chkBubbleEnabled.IsChecked == true);
@@ -1580,7 +2024,26 @@ namespace GeminiNetWatchPet
             patch["petOpacity"] = Math.Round(_sldPetOpacity.Value, 2);
             patch["petBubbleOpacity"] = Math.Round(_sldBubbleOpacity.Value, 2);
 
+            // Save per-state relative bubble offsets (blank rows omitted -> fall back to default)
+            var offMap = new Dictionary<string, object>();
+            foreach (var pair in PosStates)
+            {
+                string k = pair[0];
+                string sx = _offDxBoxes.ContainsKey(k) ? (_offDxBoxes[k].Text ?? "").Trim() : "";
+                string sy = _offDyBoxes.ContainsKey(k) ? (_offDyBoxes[k].Text ?? "").Trim() : "";
+                int dx, dy;
+                if (!string.IsNullOrEmpty(sx) && !string.IsNullOrEmpty(sy) && int.TryParse(sx, out dx) && int.TryParse(sy, out dy))
+                {
+                    offMap[k] = new Dictionary<string, object> { { "dx", dx }, { "dy", dy } };
+                }
+            }
+            patch["petBubbleOffsets"] = offMap;
+
             _engine.UpdateConfigPatch(patch, false);
+            if (profileChanged)
+            {
+                _engine.SwitchProfile(selectedProfileId);
+            }
         }
     }
 
@@ -1616,6 +2079,7 @@ namespace GeminiNetWatchPet
         private StatusBubbleWindow _statusBubble;
         private CatDialogWindow _dialogWindow;
         private PetSettingsWindow _settingsWindow;
+        private MenuItem _petSwitchProfileMenu;
 
         private DispatcherTimer _animTimer;
         private DispatcherTimer _dataTimer;
@@ -1727,6 +2191,7 @@ namespace GeminiNetWatchPet
 
             // Context menu on right-click
             ContextMenu = BuildContextMenu();
+            ContextMenuOpening += delegate { RefreshPetProfileSubmenu(); };
 
             // Mouse interactions on sprite
             _spriteImage.MouseLeftButtonDown += OnSpriteMouseDown;
@@ -1750,23 +2215,106 @@ namespace GeminiNetWatchPet
             _engine.WakePetRequested += OnEngineWakePetRequested;
         }
 
+        private bool _allowClose = false;
+        private double _lastAppliedTilt = 0;
+        private double _lastAppliedTx = 0;
+        private double _lastAppliedTy = 0;
+
+        public void AllowShutdownClose()
+        {
+            _allowClose = true;
+        }
+
+        public void WakeAndBringFront()
+        {
+            if (!_cfg.petEnabled)
+            {
+                var p = new Dictionary<string, object>();
+                p["petEnabled"] = true;
+                _engine.UpdateConfigPatch(p, true);
+                _cfg.petEnabled = true;
+            }
+            EnsureOnScreen();
+            if (!IsVisible) Show();
+            if (_statusBubble != null && _cfg.petBubbleEnabled)
+            {
+                _statusBubble.UpdateMetrics(_lastSnap ?? _engine.GetPetSnapshot(), _cfg);
+                if (!_statusBubble.IsVisible) _statusBubble.Show();
+            }
+            _isSleeping = false;
+            _tempPose = "happy_pet";
+            _tempPoseUntil = DateTime.Now.AddSeconds(2.5);
+            TriggerBounce(-13);
+            SpawnParticles(new string[] { "✦", "♥", "✨" }, 6);
+            Topmost = _cfg.petAlwaysOnTop;
+            PetWin32.EnforceTopmost(this, true);
+            if (_statusBubble != null && _statusBubble.IsVisible) PetWin32.EnforceTopmost(_statusBubble, true);
+            if (_cfg.petClickSoundEnabled) PetSoundEngine.PlayPetMeow();
+            ShowMiniChat("喵呜~ 我已经在这里陪你啦，不用重复启动哦 ✨", 3.6);
+            RepositionAuxWindows();
+        }
+
+        public void EnsureOnScreen()
+        {
+            try
+            {
+                var wa = PetUiHelpers.GetWorkAreaForPointDip(this, Left + Width / 2, Top + Height / 2);
+                double minTop = (_edgeState == PetEdgeState.Top) ? (wa.Top - ParticleHeadroom) : wa.Top;
+                if (double.IsNaN(Left) || double.IsInfinity(Left) || Left < wa.Left - Width / 2 || Left > wa.Right - Width / 2)
+                {
+                    Left = wa.Right - Width - 26;
+                }
+                else
+                {
+                    Left = Math.Max(wa.Left, Math.Min(wa.Right - Width, Left));
+                }
+                if (double.IsNaN(Top) || double.IsInfinity(Top) || Top < minTop - Height / 2 || Top > wa.Bottom)
+                {
+                    Top = wa.Bottom - Height;
+                }
+                else
+                {
+                    Top = Math.Max(minTop, Math.Min(wa.Bottom - Height, Top));
+                }
+            }
+            catch { }
+        }
+
+        private void OnSystemDisplayOrPowerChanged(object sender, EventArgs e)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        EnsureOnScreen();
+                        if (_edgeState != PetEdgeState.None && _cfg.petEdgeCling)
+                        {
+                            SnapToEdge(_edgeState, false);
+                        }
+                        if (IsVisible)
+                        {
+                            PetWin32.EnforceTopmost(this, _cfg.petAlwaysOnTop);
+                        }
+                        RepositionAuxWindows();
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
+        }
+
         private void OnEngineWakePetRequested()
         {
-            Dispatcher.BeginInvoke(new Action(delegate
+            try
             {
-                if (!IsVisible) Show();
-                if (_statusBubble != null && _cfg.petBubbleEnabled && !_statusBubble.IsVisible) _statusBubble.Show();
-                _isSleeping = false;
-                _tempPose = "happy_pet";
-                _tempPoseUntil = DateTime.Now.AddSeconds(2.5);
-                TriggerBounce(-13);
-                SpawnParticles(new string[] { "✦", "♥", "✨" }, 6);
-                PetWin32.EnforceTopmost(this, true);
-                if (_statusBubble != null && _statusBubble.IsVisible) PetWin32.EnforceTopmost(_statusBubble, true);
-                if (_cfg.petClickSoundEnabled) PetSoundEngine.PlayPetMeow();
-                ShowMiniChat("喵呜~ 我已经在这里陪你啦，不用重复启动哦 ✨", 3.6);
-                RepositionAuxWindows();
-            }));
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try { WakeAndBringFront(); } catch { }
+                }));
+            }
+            catch { }
         }
 
         private void LoadSprites()
@@ -1838,17 +2386,23 @@ namespace GeminiNetWatchPet
             }
 
             _statusBubble = new StatusBubbleWindow(
+                _engine,
                 OpenDashboardWebpage,
                 TriggerCheckWithPose,
                 OpenSettingsDialog,
                 delegate { TogglePersistentBubble(false); },
                 ToggleMinimalBubbleMode,
-                ToggleLightDarkTheme
+                ToggleLightDarkTheme,
+                SaveBubblePosition,
+                ResetCurrentStateBubblePosition,
+                SwitchTargetProfileFromUi
             );
             _dialogWindow = new CatDialogWindow(
                 OpenDashboardWebpage,
                 TriggerCheckWithPose,
-                DismissAlertDialog
+                DismissAlertDialog,
+                SaveDialogPosition,
+                ResetCurrentStateDialogPosition
             );
 
             _lastSnap = _engine.GetPetSnapshot();
@@ -1865,8 +2419,8 @@ namespace GeminiNetWatchPet
             ShowMiniChat("喵呜~ Gemini 猫猫已就位，帮你盯着网络和性能哦 ✨", 4.5);
             SpawnParticles(new string[] { "✦", "♥", "✧" }, 4);
 
-            // 30 FPS smooth animation loop
-            _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            // 20 FPS smooth low-CPU animation loop
+            _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
             _animTimer.Tick += OnAnimTick;
             _animTimer.Start();
 
@@ -1874,6 +2428,23 @@ namespace GeminiNetWatchPet
             _dataTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
             _dataTimer.Tick += OnDataTick;
             _dataTimer.Start();
+
+            try
+            {
+                SystemEvents.DisplaySettingsChanged += OnSystemDisplayOrPowerChanged;
+                SystemEvents.PowerModeChanged += OnSystemDisplayOrPowerChanged;
+            }
+            catch { }
+
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs ce)
+            {
+                // Prevent accidental Alt+F4 from leaving a zombie headless process without a pet window
+                if (!_allowClose)
+                {
+                    ce.Cancel = true;
+                    HideAll();
+                }
+            };
 
             if (!_cfg.petEnabled)
             {
@@ -1885,6 +2456,8 @@ namespace GeminiNetWatchPet
         {
             _engine.ConfigChanged -= OnEngineConfigChanged;
             _engine.WakePetRequested -= OnEngineWakePetRequested;
+            try { SystemEvents.DisplaySettingsChanged -= OnSystemDisplayOrPowerChanged; } catch { }
+            try { SystemEvents.PowerModeChanged -= OnSystemDisplayOrPowerChanged; } catch { }
             try { if (_animTimer != null) _animTimer.Stop(); } catch { }
             try { if (_dataTimer != null) _dataTimer.Stop(); } catch { }
             try { if (_statusBubble != null) _statusBubble.Close(); } catch { }
@@ -1897,7 +2470,9 @@ namespace GeminiNetWatchPet
             var cm = new ContextMenu();
 
             AddMenuItem(cm, "🌐 打开检测详情网页", delegate { OpenDashboardWebpage(); });
-            AddMenuItem(cm, "🔍 立即检测 Gemini", delegate { TriggerCheckWithPose(); });
+            AddMenuItem(cm, "🔍 立即检测当前目标", delegate { TriggerCheckWithPose(); });
+            _petSwitchProfileMenu = new MenuItem { Header = "🎯 切换检测目标 / IP" };
+            cm.Items.Add(_petSwitchProfileMenu);
             cm.Items.Add(new Separator());
             AddMenuItem(cm, "🐟 喂小鱼干 / 摸摸头", delegate { FeedAndPet(); });
             AddMenuItem(cm, "😴 休息趴屏 / 唤醒", delegate { ToggleSleepOrDock(); });
@@ -1905,8 +2480,10 @@ namespace GeminiNetWatchPet
             cm.Items.Add(new Separator());
             AddMenuItem(cm, "💬 显示 / 隐藏常驻状态气泡", delegate { TogglePersistentBubble(!_cfg.petBubbleEnabled); });
             AddMenuItem(cm, "✨ 切换极简 / 标准气泡模式", delegate { ToggleMinimalBubbleMode(); });
+            AddMenuItem(cm, "📍 恢复当前姿态框默认位置", delegate { ResetCurrentStateBoxPositions(); });
+            AddMenuItem(cm, "📍 恢复全部姿态框默认位置", delegate { ResetAllBoxPositions(); });
             AddMenuItem(cm, "🌗 切换日间 / 夜间模式（同步网页）", delegate { ToggleLightDarkTheme(); });
-            AddMenuItem(cm, "⚙️ 桌宠与显示项设置...", delegate { OpenSettingsDialog(); });
+            AddMenuItem(cm, "⚙️ 桌宠、IP 与气泡设置...", delegate { OpenSettingsDialog(); });
             AddMenuItem(cm, "⏸️ 暂停 / 继续监控", delegate
             {
                 bool paused = _engine.TogglePause();
@@ -1924,6 +2501,105 @@ namespace GeminiNetWatchPet
             var mi = new MenuItem { Header = header };
             mi.Click += click;
             cm.Items.Add(mi);
+        }
+
+        private void RefreshPetProfileSubmenu()
+        {
+            if (_petSwitchProfileMenu == null || _engine == null) return;
+            _petSwitchProfileMenu.Items.Clear();
+            var cfg = _engine.GetConfigSnapshot();
+            if (cfg.monitorProfiles == null) return;
+            foreach (var prof in cfg.monitorProfiles)
+            {
+                if (prof == null) continue;
+                string pid = prof.id;
+                bool isAct = pid.Equals(cfg.activeProfileId, StringComparison.OrdinalIgnoreCase);
+                string tag = prof.type == "gemini" ? "Gemini" : prof.type.ToUpperInvariant();
+                var item = new MenuItem
+                {
+                    Header = string.Format("{0}{1}  [{2}]", isAct ? "✓ " : "    ", prof.name, tag),
+                    FontWeight = isAct ? FontWeights.Bold : FontWeights.Normal
+                };
+                item.Click += delegate { SwitchTargetProfileFromUi(pid); };
+                _petSwitchProfileMenu.Items.Add(item);
+            }
+        }
+
+        private void SwitchTargetProfileFromUi(string profileId)
+        {
+            var updated = _engine.SwitchProfile(profileId);
+            var active = MonitorEngine.GetActiveProfile(updated);
+            _isSleeping = false;
+            _isWalking = false;
+            _isHissingAlert = false;
+            _tempPose = "checking_lens";
+            _tempPoseUntil = DateTime.Now.AddSeconds(2.6);
+            TriggerBounce(-10);
+            ShowMiniChat(string.Format("🎯 已切换监控目标：{0}（{1}）", active.name, active.target), 3.4);
+        }
+
+        private string GetCurrentStateKey()
+        {
+            if (_edgeState == PetEdgeState.Top) return "top";
+            if (_edgeState == PetEdgeState.Bottom) return "bottom";
+            if (_edgeState == PetEdgeState.Left) return "left";
+            if (_edgeState == PetEdgeState.Right) return "right";
+            return "float";
+        }
+
+        private static string GetStateDisplayName(string stateKey)
+        {
+            if (stateKey == "top") return "上贴边";
+            if (stateKey == "bottom") return "下贴边";
+            if (stateKey == "left") return "左贴边";
+            if (stateKey == "right") return "右贴边";
+            return "悬浮";
+        }
+
+        private void SaveBubblePosition(double bubbleLeft, double bubbleTop)
+        {
+            string stKey = GetCurrentStateKey();
+            int dx = (int)Math.Round(bubbleLeft - Left);
+            int dy = (int)Math.Round(bubbleTop - Top);
+            if (_cfg.petBubbleOffsets == null) _cfg.petBubbleOffsets = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+            _cfg.petBubbleOffsets[stKey] = new RelativeOffset { dx = dx, dy = dy };
+            _engine.SetBoxRelativeOffset("bubble", stKey, dx, dy);
+        }
+
+        private void SaveDialogPosition(double dlgLeft, double dlgTop)
+        {
+            string stKey = GetCurrentStateKey();
+            int dx = (int)Math.Round(dlgLeft - Left);
+            int dy = (int)Math.Round(dlgTop - Top);
+            if (_cfg.petDialogOffsets == null) _cfg.petDialogOffsets = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+            _cfg.petDialogOffsets[stKey] = new RelativeOffset { dx = dx, dy = dy };
+            _engine.SetBoxRelativeOffset("dialog", stKey, dx, dy);
+        }
+
+        private void ResetCurrentStateBubblePosition()
+        {
+            string stKey = GetCurrentStateKey();
+            _engine.ResetBoxPositions("bubble", stKey);
+            ShowMiniChat(string.Format("📍 「{0}」气泡已恢复默认相对位置~", GetStateDisplayName(stKey)), 2.6);
+        }
+
+        private void ResetCurrentStateDialogPosition()
+        {
+            string stKey = GetCurrentStateKey();
+            _engine.ResetBoxPositions("dialog", stKey);
+        }
+
+        private void ResetCurrentStateBoxPositions()
+        {
+            string stKey = GetCurrentStateKey();
+            _engine.ResetBoxPositions("all", stKey);
+            ShowMiniChat(string.Format("📍 「{0}」气泡与对话框已恢复默认位置~", GetStateDisplayName(stKey)), 2.6);
+        }
+
+        private void ResetAllBoxPositions()
+        {
+            _engine.ResetBoxPositions("all", "all");
+            ShowMiniChat("📍 全部 5 种姿态（上/下/左/右/悬浮）均已恢复默认位置~", 2.8);
         }
 
         private void OnEngineConfigChanged(MonitorConfig updated)
@@ -2014,7 +2690,7 @@ namespace GeminiNetWatchPet
                     return;
                 }
                 string iconPath = System.IO.Path.Combine(_spriteDir, "gemini_cat.ico");
-                _settingsWindow = new PetSettingsWindow(_engine, iconPath, OpenDashboardWebpage, delegate
+                _settingsWindow = new PetSettingsWindow(_engine, iconPath, GetCurrentStateKey(), OpenDashboardWebpage, delegate
                 {
                     _engine.EnqueueTestNotification();
                 }, ApplyLiveAppearancePreview);
@@ -2436,14 +3112,15 @@ namespace GeminiNetWatchPet
                 double gpu = Convert.ToDouble(_lastSnap["gpuPercent"]);
                 string st = Convert.ToString(_lastSnap["status"]);
                 long apiMs = Convert.ToInt64(_lastSnap["apiMs"]);
+                string targetName = _lastSnap.ContainsKey("activeTargetName") ? Convert.ToString(_lastSnap["activeTargetName"]) : "Gemini";
 
-                if (st == "down") return "呜… Gemini 连不上啦，快点「打开网页」看看原因吧！";
+                if (st == "down") return string.Format("呜… {0} 连不上啦，快点「打开网页」看看原因吧！", targetName);
                 if (st == "degraded") return "网络好像有点轻微波动，猫猫正在紧盯重试中…";
                 if (cpu >= 82) return string.Format("CPU 都 {0:0}% 啦！电脑热乎乎的可以烤猫猫了 🔥", cpu);
                 if (gpu >= 82) return string.Format("GPU 飙到 {0:0}% 咯！在跑大模型还是打游戏呀？✨", gpu);
                 if (apiMs > 0 && _rng.Next(3) == 0)
                 {
-                    return string.Format("Gemini API 仅 {0}ms，顺畅得像丝绸一样喵~ ✨", apiMs);
+                    return string.Format("{0} 仅 {1}ms，顺畅得像丝绸一样喵~ ✨", targetName, apiMs);
                 }
             }
             return HappyLines[_rng.Next(HappyLines.Length)];
@@ -2489,31 +3166,37 @@ namespace GeminiNetWatchPet
 
         private void OnDataTick(object sender, EventArgs e)
         {
-            if (!_engine.IsRunning) return;
-            _lastSnap = _engine.GetPetSnapshot();
-
-            if (_statusBubble != null && _cfg.petEnabled && _cfg.petBubbleEnabled && IsVisible)
+            try
             {
-                _statusBubble.UpdateMetrics(_lastSnap, _cfg);
-                if (!_statusBubble.IsVisible) _statusBubble.Show();
-                RepositionAuxWindows();
-            }
+                if (!_engine.IsRunning) return;
+                _lastSnap = _engine.GetPetSnapshot();
 
-            // Re-assert always-on-top periodically so taskbar / fullscreen transitions never bury the overlay
-            if (_cfg.petAlwaysOnTop && (DateTime.Now - _lastTopmostPulse).TotalSeconds >= 3)
-            {
-                _lastTopmostPulse = DateTime.Now;
-                if (IsVisible) PetWin32.EnforceTopmost(this, true);
-                if (_statusBubble != null && _statusBubble.IsVisible) PetWin32.EnforceTopmost(_statusBubble, true);
-                if (_dialogWindow != null && _dialogWindow.IsVisible) PetWin32.EnforceTopmost(_dialogWindow, true);
+                if (_statusBubble != null && _cfg.petEnabled && _cfg.petBubbleEnabled && IsVisible)
+                {
+                    _statusBubble.UpdateMetrics(_lastSnap, _cfg);
+                    if (!_statusBubble.IsVisible) _statusBubble.Show();
+                    RepositionAuxWindows();
+                }
+
+                // Re-assert always-on-top periodically so taskbar / fullscreen transitions never bury the overlay
+                if (_cfg.petAlwaysOnTop && (DateTime.Now - _lastTopmostPulse).TotalSeconds >= 4)
+                {
+                    _lastTopmostPulse = DateTime.Now;
+                    if (IsVisible) PetWin32.EnforceTopmost(this, true);
+                    if (_statusBubble != null && _statusBubble.IsVisible) PetWin32.EnforceTopmost(_statusBubble, true);
+                    if (_dialogWindow != null && _dialogWindow.IsVisible) PetWin32.EnforceTopmost(_dialogWindow, true);
+                }
             }
+            catch { }
         }
 
         private void OnAnimTick(object sender, EventArgs e)
         {
-            if (!IsVisible) return;
-            DateTime now = DateTime.Now;
-            _animTime += 0.033;
+            try
+            {
+                if (!IsVisible) return;
+                DateTime now = DateTime.Now;
+                _animTime += 0.05;
 
             // Auto-hide casual chat bubble or recovery alert after timer
             if (_dialogWindow != null && _dialogWindow.IsVisible)
@@ -2534,7 +3217,7 @@ namespace GeminiNetWatchPet
             for (int i = _particles.Count - 1; i >= 0; i--)
             {
                 var p = _particles[i];
-                p.Life += 0.033;
+                p.Life += 0.05;
                 if (p.Life >= p.MaxLife)
                 {
                     _rootCanvas.Children.Remove(p.Visual);
@@ -2722,9 +3405,24 @@ namespace GeminiNetWatchPet
             }
 
             SetSprite(desiredSprite, flipLeft);
-            _tiltRotate.Angle = tiltDeg;
-            _bounceTranslate.X = shakeX;
-            _bounceTranslate.Y = _bounceOffset + breathY;
+            if (Math.Abs(tiltDeg - _lastAppliedTilt) > 0.15)
+            {
+                _tiltRotate.Angle = tiltDeg;
+                _lastAppliedTilt = tiltDeg;
+            }
+            double finalTy = _bounceOffset + breathY;
+            if (Math.Abs(shakeX - _lastAppliedTx) > 0.15)
+            {
+                _bounceTranslate.X = shakeX;
+                _lastAppliedTx = shakeX;
+            }
+            if (Math.Abs(finalTy - _lastAppliedTy) > 0.15)
+            {
+                _bounceTranslate.Y = finalTy;
+                _lastAppliedTy = finalTy;
+            }
+            }
+            catch { }
         }
 
         private void SetSprite(string key, bool flipLeft)
@@ -2747,9 +3445,11 @@ namespace GeminiNetWatchPet
 
         private void RepositionAuxWindows()
         {
+            string stateKey = GetCurrentStateKey();
+            _engine.CurrentPetState = stateKey;
             var wa = PetUiHelpers.GetWorkAreaForPointDip(this, Left + Width / 2, Top + Height / 2);
 
-            // 1) Position Persistent Status Bubble smartly beside or above the cat
+            // 1) Position Persistent Status Bubble (per-state relative offset if configured, otherwise smart default!)
             Rect statusRect = Rect.Empty;
             if (_statusBubble != null && _statusBubble.IsVisible)
             {
@@ -2757,53 +3457,87 @@ namespace GeminiNetWatchPet
                 double bw = _statusBubble.ActualWidth > 10 ? _statusBubble.ActualWidth : 220;
                 double bh = _statusBubble.ActualHeight > 10 ? _statusBubble.ActualHeight : 140;
 
-                double bx, by;
-                if (_edgeState == PetEdgeState.Left)
+                RelativeOffset customBubbleOff = null;
+                if (_cfg.petBubbleOffsets != null) _cfg.petBubbleOffsets.TryGetValue(stateKey, out customBubbleOff);
+
+                if (_statusBubble.IsDraggingBox)
                 {
-                    bx = Left + Width - 10;
-                    by = Top + (Height - bh) / 2;
+                    statusRect = new Rect(_statusBubble.Left, _statusBubble.Top, bw, bh);
                 }
-                else if (_edgeState == PetEdgeState.Right)
+                else if (customBubbleOff != null)
                 {
-                    bx = Left - bw + 10;
-                    by = Top + (Height - bh) / 2;
-                }
-                else if (_edgeState == PetEdgeState.Top)
-                {
-                    bx = Left + (Width - bw) / 2;
-                    by = Top + Height - 4;
+                    double targetX = Left + customBubbleOff.dx;
+                    double targetY = Top + customBubbleOff.dy;
+                    var bWa = PetUiHelpers.GetWorkAreaForPointDip(_statusBubble, targetX + bw / 2, targetY + bh / 2);
+                    double bx = Math.Max(bWa.Left + 2, Math.Min(bWa.Right - bw - 2, targetX));
+                    double by = Math.Max(bWa.Top + 2, Math.Min(bWa.Bottom - bh - 2, targetY));
+                    _statusBubble.Left = bx;
+                    _statusBubble.Top = by;
+                    statusRect = new Rect(bx, by, bw, bh);
                 }
                 else
                 {
-                    // Prefer directly above the cat; nestle closer only when actually lying flat
-                    bool isFlatPose = !_isHissingAlert && _tempPose == null && (_edgeState == PetEdgeState.Bottom || _isSleeping);
-                    double visualTop = isFlatPose ? (Top + Height * 0.24) : Top;
-                    if (visualTop - bh >= wa.Top + 6)
+                    double bx, by;
+                    if (_edgeState == PetEdgeState.Left)
+                    {
+                        bx = Left + Width - 10;
+                        by = Top + (Height - bh) / 2;
+                    }
+                    else if (_edgeState == PetEdgeState.Right)
+                    {
+                        bx = Left - bw + 10;
+                        by = Top + (Height - bh) / 2;
+                    }
+                    else if (_edgeState == PetEdgeState.Top)
                     {
                         bx = Left + (Width - bw) / 2;
-                        by = visualTop - bh + (isFlatPose ? 18 : 8);
+                        by = Top + Height - 4;
                     }
                     else
                     {
-                        bool spaceLeft = (Left - wa.Left) > (wa.Right - (Left + Width));
-                        bx = spaceLeft ? (Left - bw + 8) : (Left + Width - 8);
-                        by = Top + 8;
+                        // Prefer directly above the cat; nestle closer only when actually lying flat
+                        bool isFlatPose = !_isHissingAlert && _tempPose == null && (_edgeState == PetEdgeState.Bottom || _isSleeping);
+                        double visualTop = isFlatPose ? (Top + Height * 0.24) : Top;
+                        if (visualTop - bh >= wa.Top + 6)
+                        {
+                            bx = Left + (Width - bw) / 2;
+                            by = visualTop - bh + (isFlatPose ? 18 : 8);
+                        }
+                        else
+                        {
+                            bool spaceLeft = (Left - wa.Left) > (wa.Right - (Left + Width));
+                            bx = spaceLeft ? (Left - bw + 8) : (Left + Width - 8);
+                            by = Top + 8;
+                        }
                     }
-                }
 
-                bx = Math.Max(wa.Left + 4, Math.Min(wa.Right - bw - 4, bx));
-                by = Math.Max(wa.Top + 4, Math.Min(wa.Bottom - bh - 4, by));
-                _statusBubble.Left = bx;
-                _statusBubble.Top = by;
-                statusRect = new Rect(bx, by, bw, bh);
+                    bx = Math.Max(wa.Left + 4, Math.Min(wa.Right - bw - 4, bx));
+                    by = Math.Max(wa.Top + 4, Math.Min(wa.Bottom - bh - 4, by));
+                    _statusBubble.Left = bx;
+                    _statusBubble.Top = by;
+                    statusRect = new Rect(bx, by, bw, bh);
+                }
             }
 
-            // 2) Position Cat Speech / Hissing Alert Dialog Box without colliding with Status Bubble!
-            if (_dialogWindow != null && _dialogWindow.IsVisible)
+            // 2) Position Cat Speech / Hissing Alert Dialog Box (per-state relative offset if configured, otherwise smart default!)
+            if (_dialogWindow != null && _dialogWindow.IsVisible && !_dialogWindow.IsDraggingBox)
             {
                 _dialogWindow.UpdateLayout();
                 double dw = _dialogWindow.ActualWidth > 10 ? _dialogWindow.ActualWidth : 280;
                 double dh = _dialogWindow.ActualHeight > 10 ? _dialogWindow.ActualHeight : 110;
+
+                RelativeOffset customDlgOff = null;
+                if (_cfg.petDialogOffsets != null) _cfg.petDialogOffsets.TryGetValue(stateKey, out customDlgOff);
+
+                if (customDlgOff != null)
+                {
+                    double targetX = Left + customDlgOff.dx;
+                    double targetY = Top + customDlgOff.dy;
+                    var dWa = PetUiHelpers.GetWorkAreaForPointDip(_dialogWindow, targetX + dw / 2, targetY + dh / 2);
+                    _dialogWindow.Left = Math.Max(dWa.Left + 2, Math.Min(dWa.Right - dw - 2, targetX));
+                    _dialogWindow.Top = Math.Max(dWa.Top + 2, Math.Min(dWa.Bottom - dh - 2, targetY));
+                    return;
+                }
 
                 double dx, dy;
                 bool moreSpaceLeft = (Left - wa.Left) >= (wa.Right - (Left + Width));
@@ -2905,8 +3639,17 @@ namespace GeminiNetWatchPet
         {
             try
             {
+                // Avoid D3D9 render-thread freezes/crashes on laptop sleep-resume & hybrid GPU / virtual display switches
+                try { RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; } catch { }
+
                 _dispatcher = Dispatcher.CurrentDispatcher;
+                _dispatcher.UnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
+                {
+                    e.Handled = true;
+                };
+
                 _petWindow = new GeminiPetWindow(_engine, _spriteDir, _dashboardUrl, _onRequestExit);
+                _engine.WakePetHandler = WakeAndVerify;
                 _petWindow.Show();
                 IsReady = true;
                 _readyEvent.Set();
@@ -2916,6 +3659,75 @@ namespace GeminiNetWatchPet
             {
                 InitError = ex.ToString();
                 _readyEvent.Set();
+            }
+            finally
+            {
+                IsReady = false;
+                try { if (_engine.WakePetHandler == WakeAndVerify) _engine.WakePetHandler = null; } catch { }
+            }
+        }
+
+        public bool IsHealthy()
+        {
+            if (_disposed || !IsReady || _uiThread == null || !_uiThread.IsAlive || _dispatcher == null || _dispatcher.HasShutdownStarted)
+                return false;
+            return PingDispatcher(1500);
+        }
+
+        public bool PingDispatcher(int timeoutMs)
+        {
+            if (_disposed || _dispatcher == null || _dispatcher.HasShutdownStarted || _uiThread == null || !_uiThread.IsAlive)
+                return false;
+            using (var ack = new ManualResetEventSlim(false))
+            {
+                try
+                {
+                    _dispatcher.BeginInvoke(new Action(delegate { try { ack.Set(); } catch { } }));
+                    return ack.Wait(timeoutMs);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public bool WakeAndVerify()
+        {
+            if (_disposed || _dispatcher == null || _dispatcher.HasShutdownStarted || _uiThread == null || !_uiThread.IsAlive)
+                return false;
+
+            using (var ack = new ManualResetEventSlim(false))
+            {
+                bool ok = false;
+                try
+                {
+                    _dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        try
+                        {
+                            if (_petWindow == null)
+                            {
+                                _petWindow = new GeminiPetWindow(_engine, _spriteDir, _dashboardUrl, _onRequestExit);
+                            }
+                            _petWindow.WakeAndBringFront();
+                            ok = _petWindow.IsVisible;
+                        }
+                        catch
+                        {
+                            ok = false;
+                        }
+                        finally
+                        {
+                            try { ack.Set(); } catch { }
+                        }
+                    }));
+                    return ack.Wait(2200) && ok;
+                }
+                catch
+                {
+                    return false;
+                }
             }
         }
 
@@ -2964,15 +3776,25 @@ namespace GeminiNetWatchPet
         {
             if (_disposed) return;
             _disposed = true;
+            try { if (_engine.WakePetHandler == WakeAndVerify) _engine.WakePetHandler = null; } catch { }
             try
             {
                 if (_dispatcher != null && !_dispatcher.HasShutdownStarted)
                 {
-                    _dispatcher.Invoke(new Action(delegate
+                    var op = _dispatcher.BeginInvoke(new Action(delegate
                     {
-                        try { if (_petWindow != null) _petWindow.Close(); } catch { }
+                        try
+                        {
+                            if (_petWindow != null)
+                            {
+                                _petWindow.AllowShutdownClose();
+                                _petWindow.Close();
+                            }
+                        }
+                        catch { }
                         try { _dispatcher.InvokeShutdown(); } catch { }
                     }));
+                    op.Wait(TimeSpan.FromMilliseconds(1500));
                 }
             }
             catch { }

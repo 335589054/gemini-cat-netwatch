@@ -55,7 +55,7 @@
           <div class="status-badge-wrap">
             <div class="status-orb" id="heroOrb"></div>
             <div>
-              <div class="eyebrow">GEMINI 环境状态</div>
+              <div class="eyebrow" id="heroEyebrow">当前监控目标</div>
               <h2 class="hero-title" id="heroTitle">正在执行首次检测...</h2>
             </div>
           </div>
@@ -65,11 +65,27 @@
           </div>
         </div>
 
-        <p class="hero-desc" id="heroDesc">正在通过当前网络与代理通道探测 Gemini API、Gemini Web 及 Ping 节点...</p>
+        <p class="hero-desc" id="heroDesc">正在通过当前网络与代理通道探测目标节点...</p>
+
+        <!-- Multi-IP / Target Quick Switcher -->
+        <div class="target-switcher">
+          <div class="target-chips" id="targetProfileChips"></div>
+          <div class="target-add-row">
+            <input id="quickTargetInput" type="text" placeholder="手动添加 IP / IP:端口 / 网址，如 192.168.1.1 或 1.1.1.1:443" />
+            <input id="quickTargetName" type="text" placeholder="别名（可选）" />
+            <select id="quickTargetType" title="探测协议类型">
+              <option value="auto">自动识别</option>
+              <option value="icmp">ICMP Ping</option>
+              <option value="tcp">TCP 端口</option>
+              <option value="http">HTTP(S)</option>
+            </select>
+            <button type="button" class="btn btn-xs btn-primary" id="btnAddQuickTarget">＋ 添加并切换</button>
+          </div>
+        </div>
 
         <div class="kpi-strip">
           <div class="kpi-item">
-            <span class="kpi-label">Gemini API 延迟</span>
+            <span class="kpi-label" id="kpiPrimaryLabel">当前目标延迟</span>
             <span class="kpi-value mono" id="kpiApiMs">--</span>
           </div>
           <div class="kpi-item">
@@ -143,13 +159,13 @@
 
     <!-- Probe Cards Grid -->
     <section class="probes-grid" id="probesGrid">
-      <div class="card probe-card" data-key="geminiApi">
+      <div class="card probe-card" data-key="geminiApi" id="primaryProbeCard">
         <div class="probe-head">
-          <span class="probe-name">Gemini API</span>
+          <span class="probe-name" id="name-geminiApi">Gemini API</span>
           <span class="status-tag tag-idle" id="tag-geminiApi">等待</span>
         </div>
         <div class="probe-latency mono" id="ms-geminiApi">--</div>
-        <div class="probe-target mono">generativelanguage.googleapis.com</div>
+        <div class="probe-target mono" id="target-geminiApi">generativelanguage.googleapis.com</div>
         <div class="probe-detail" id="detail-geminiApi">HTTPS 接口可达性</div>
       </div>
 
@@ -430,6 +446,50 @@
               <label for="cfgBubbleOpacity">气泡透明度</label>
               <input id="cfgBubbleOpacity" type="range" min="0.25" max="1.0" step="0.05" value="0.94" />
               <span class="pet-scale-readout mono" id="bubbleOpacityVal">94%</span>
+            </div>
+            <div class="pos-offsets-block">
+              <div class="pos-reset-row">
+                <span class="pet-sub-label">各姿态气泡相对位置（留空按默认；桌面拖动气泡会自动写入对应姿态）：</span>
+                <button type="button" class="btn btn-xs" id="btnResetBoxPos">📍 全部恢复默认</button>
+              </div>
+              <div class="offset-table" id="offsetTable">
+                <div class="offset-row offset-head">
+                  <span>猫猫姿态</span>
+                  <span>X 偏移 (px)</span>
+                  <span>Y 偏移 (px)</span>
+                  <span>操作</span>
+                </div>
+                <div class="offset-row" data-state="top">
+                  <span class="offset-state-label">上贴边 <em class="state-now hidden">当前</em></span>
+                  <input type="number" class="mono" id="off-top-x" placeholder="默认" />
+                  <input type="number" class="mono" id="off-top-y" placeholder="默认" />
+                  <button type="button" class="btn btn-xs offset-clear" data-clear-state="top">默认</button>
+                </div>
+                <div class="offset-row" data-state="bottom">
+                  <span class="offset-state-label">下贴边 <em class="state-now hidden">当前</em></span>
+                  <input type="number" class="mono" id="off-bottom-x" placeholder="默认" />
+                  <input type="number" class="mono" id="off-bottom-y" placeholder="默认" />
+                  <button type="button" class="btn btn-xs offset-clear" data-clear-state="bottom">默认</button>
+                </div>
+                <div class="offset-row" data-state="left">
+                  <span class="offset-state-label">左贴边 <em class="state-now hidden">当前</em></span>
+                  <input type="number" class="mono" id="off-left-x" placeholder="默认" />
+                  <input type="number" class="mono" id="off-left-y" placeholder="默认" />
+                  <button type="button" class="btn btn-xs offset-clear" data-clear-state="left">默认</button>
+                </div>
+                <div class="offset-row" data-state="right">
+                  <span class="offset-state-label">右贴边 <em class="state-now hidden">当前</em></span>
+                  <input type="number" class="mono" id="off-right-x" placeholder="默认" />
+                  <input type="number" class="mono" id="off-right-y" placeholder="默认" />
+                  <button type="button" class="btn btn-xs offset-clear" data-clear-state="right">默认</button>
+                </div>
+                <div class="offset-row" data-state="float">
+                  <span class="offset-state-label">悬浮 <em class="state-now hidden">当前</em></span>
+                  <input type="number" class="mono" id="off-float-x" placeholder="默认" />
+                  <input type="number" class="mono" id="off-float-y" placeholder="默认" />
+                  <button type="button" class="btn btn-xs offset-clear" data-clear-state="float">默认</button>
+                </div>
+              </div>
             </div>
           </div>
 

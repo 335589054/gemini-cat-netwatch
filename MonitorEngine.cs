@@ -61,6 +61,40 @@ namespace GeminiNetWatch
         public bool autoStartEnabled = false;
         public int petPosX = -1;
         public int petPosY = -1;
+        // Per-state relative offsets (keys: "top" | "bottom" | "left" | "right" | "float"; absent key = use default)
+        public Dictionary<string, RelativeOffset> petBubbleOffsets = new Dictionary<string, RelativeOffset>();
+        public Dictionary<string, RelativeOffset> petDialogOffsets = new Dictionary<string, RelativeOffset>();
+
+        // Multi-target / custom IP monitoring profiles
+        public string activeProfileId = "gemini";
+        public List<MonitorTargetProfile> monitorProfiles = null;
+
+        public static List<MonitorTargetProfile> CreateDefaultProfiles()
+        {
+            return new List<MonitorTargetProfile>
+            {
+                new MonitorTargetProfile { id = "gemini", name = "Gemini 服务", type = "gemini", target = "https://generativelanguage.googleapis.com/v1beta/models", useProxy = "inherit" },
+                new MonitorTargetProfile { id = "cf_1111", name = "Cloudflare 1.1.1.1", type = "icmp", target = "1.1.1.1", useProxy = "direct" },
+                new MonitorTargetProfile { id = "google_8888", name = "Google 8.8.8.8", type = "icmp", target = "8.8.8.8", useProxy = "direct" },
+                new MonitorTargetProfile { id = "ali_223", name = "国内 223.5.5.5", type = "icmp", target = "223.5.5.5", useProxy = "direct" },
+                new MonitorTargetProfile { id = "github_https", name = "GitHub API", type = "http", target = "https://api.github.com", useProxy = "inherit" }
+            };
+        }
+    }
+
+    public class RelativeOffset
+    {
+        public int dx = 0;
+        public int dy = 0;
+    }
+
+    public class MonitorTargetProfile
+    {
+        public string id = "";
+        public string name = "";
+        public string type = "icmp"; // gemini | icmp | tcp | http
+        public string target = "";
+        public string useProxy = "inherit"; // inherit | direct
     }
 
     public class SystemMetrics
@@ -467,6 +501,7 @@ namespace GeminiNetWatch
         public long googleMs;
         public long pingMs;
         public string ip;
+        public string targetName;
         public string summary;
     }
 
@@ -513,12 +548,15 @@ namespace GeminiNetWatch
         private volatile bool _manualCheckRequested = false;
         private volatile bool _manualIpRefreshRequested = false;
         private int _ipLookupInFlight = 0;
+        private long _profileGeneration = 0;
 
         private readonly AutoResetEvent _wakeSignal = new AutoResetEvent(false);
         public readonly ConcurrentQueue<AlertEvent> AlertQueue = new ConcurrentQueue<AlertEvent>();
         public readonly AutoResetEvent AlertSignal = new AutoResetEvent(false);
         public event Action<MonitorConfig> ConfigChanged;
         public event Action WakePetRequested;
+        public Func<bool> WakePetHandler;
+        public volatile string CurrentPetState = "float";
         private const string AutoStartRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string AutoStartRegName = "GeminiNetWatchPet";
 
@@ -651,6 +689,337 @@ namespace GeminiNetWatch
             if (double.IsNaN(cfg.petBubbleOpacity) || cfg.petBubbleOpacity < 0.25) cfg.petBubbleOpacity = 0.25;
             if (cfg.petBubbleOpacity > 1.0) cfg.petBubbleOpacity = 1.0;
             if (cfg.theme != "dark" && cfg.theme != "light") cfg.theme = "dark";
+            cfg.petBubbleOffsets = SanitizeOffsetMap(cfg.petBubbleOffsets);
+            cfg.petDialogOffsets = SanitizeOffsetMap(cfg.petDialogOffsets);
+
+            if (cfg.monitorProfiles == null || cfg.monitorProfiles.Count == 0)
+            {
+                cfg.monitorProfiles = MonitorConfig.CreateDefaultProfiles();
+            }
+            var cleanProfiles = new List<MonitorTargetProfile>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasGemini = false;
+            foreach (var p in cfg.monitorProfiles)
+            {
+                if (p == null) continue;
+                string pid = string.IsNullOrWhiteSpace(p.id) ? ("ip_" + Guid.NewGuid().ToString("N").Substring(0, 6)) : p.id.Trim();
+                if (seenIds.Contains(pid)) continue;
+                string ptype = (p.type ?? "icmp").Trim().ToLowerInvariant();
+                if (ptype != "gemini" && ptype != "icmp" && ptype != "tcp" && ptype != "http") ptype = DetectTargetType(p.target);
+                string ptarget = (p.target ?? "").Trim();
+                if (ptype == "gemini" && string.IsNullOrEmpty(ptarget)) ptarget = cfg.geminiApiUrl;
+                if (string.IsNullOrEmpty(ptarget)) continue;
+                string pname = string.IsNullOrWhiteSpace(p.name) ? ptarget : p.name.Trim();
+                string pproxy = (p.useProxy == "direct") ? "direct" : "inherit";
+                seenIds.Add(pid);
+                if (pid.Equals("gemini", StringComparison.OrdinalIgnoreCase)) hasGemini = true;
+                cleanProfiles.Add(new MonitorTargetProfile { id = pid, name = pname, type = ptype, target = ptarget, useProxy = pproxy });
+            }
+            if (!hasGemini)
+            {
+                cleanProfiles.Insert(0, new MonitorTargetProfile { id = "gemini", name = "Gemini 服务", type = "gemini", target = cfg.geminiApiUrl, useProxy = "inherit" });
+            }
+            cfg.monitorProfiles = cleanProfiles;
+            if (string.IsNullOrWhiteSpace(cfg.activeProfileId) || !cfg.monitorProfiles.Any(x => x.id.Equals(cfg.activeProfileId, StringComparison.OrdinalIgnoreCase)))
+            {
+                cfg.activeProfileId = cfg.monitorProfiles[0].id;
+            }
+        }
+
+        public static string DetectTargetType(string rawTarget)
+        {
+            string t = (rawTarget ?? "").Trim();
+            if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return "http";
+            // Detect host:port or [ipv6]:port
+            int lastColon = t.LastIndexOf(':');
+            if (lastColon > 0 && lastColon < t.Length - 1)
+            {
+                string portPart = t.Substring(lastColon + 1);
+                int portNum;
+                if (int.TryParse(portPart, out portNum) && portNum >= 1 && portNum <= 65535)
+                {
+                    // Ensure it's not a bare IPv6 address without brackets
+                    int firstColon = t.IndexOf(':');
+                    if (firstColon == lastColon || t.StartsWith("["))
+                        return "tcp";
+                }
+            }
+            return "icmp";
+        }
+
+        public static MonitorTargetProfile GetActiveProfile(MonitorConfig cfg)
+        {
+            if (cfg != null && cfg.monitorProfiles != null && cfg.monitorProfiles.Count > 0)
+            {
+                foreach (var p in cfg.monitorProfiles)
+                {
+                    if (p != null && p.id.Equals(cfg.activeProfileId, StringComparison.OrdinalIgnoreCase))
+                        return p;
+                }
+                return cfg.monitorProfiles[0];
+            }
+            return new MonitorTargetProfile { id = "gemini", name = "Gemini 服务", type = "gemini", target = "https://generativelanguage.googleapis.com/v1beta/models", useProxy = "inherit" };
+        }
+
+        public MonitorConfig SwitchProfile(string profileId)
+        {
+            MonitorConfig updated;
+            MonitorTargetProfile active;
+            lock (_stateLock)
+            {
+                if (!string.IsNullOrWhiteSpace(profileId) && _config.monitorProfiles != null &&
+                    _config.monitorProfiles.Any(x => x.id.Equals(profileId.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    _config.activeProfileId = profileId.Trim();
+                }
+                SanitizeConfig(_config);
+                active = GetActiveProfile(_config);
+                _alertWindow.Clear();
+                _wasInAlertState = false;
+                _consecutiveFailures = 0;
+                _downSince = DateTime.MinValue;
+                _isRetrying = false;
+                _probes.Remove("activeTarget");
+                _overallStatus = "checking";
+                Interlocked.Increment(ref _profileGeneration);
+                SaveConfig();
+                updated = CloneConfig(_config);
+            }
+            AddEvent("info", "system", string.Format("已切换检测目标：{0}", active.name), string.Format("{0} ({1})", active.target, active.type.ToUpperInvariant()));
+            _manualCheckRequested = true;
+            _wakeSignal.Set();
+            var handler = ConfigChanged;
+            if (handler != null) { try { handler(updated); } catch { } }
+            return updated;
+        }
+
+        public MonitorConfig AddOrUpdateProfile(string id, string name, string target, string type, string useProxy, bool activateNow)
+        {
+            string cleanTarget = (target ?? "").Trim();
+            if (string.IsNullOrEmpty(cleanTarget)) return GetConfigSnapshot();
+
+            string cleanType = (type ?? "auto").Trim().ToLowerInvariant();
+            if (cleanType == "auto" || (cleanType != "gemini" && cleanType != "icmp" && cleanType != "tcp" && cleanType != "http"))
+            {
+                cleanType = DetectTargetType(cleanTarget);
+            }
+            string cleanName = string.IsNullOrWhiteSpace(name) ? cleanTarget : name.Trim();
+            string cleanProxy = (useProxy == "direct") ? "direct" : "inherit";
+
+            MonitorConfig updated;
+            string finalId;
+            lock (_stateLock)
+            {
+                if (_config.monitorProfiles == null) _config.monitorProfiles = MonitorConfig.CreateDefaultProfiles();
+                MonitorTargetProfile existing = null;
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    existing = _config.monitorProfiles.FirstOrDefault(x => x.id.Equals(id.Trim(), StringComparison.OrdinalIgnoreCase));
+                }
+                if (existing == null)
+                {
+                    existing = _config.monitorProfiles.FirstOrDefault(x => x.type == cleanType && x.target.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase));
+                }
+                if (existing != null)
+                {
+                    existing.name = cleanName;
+                    existing.target = cleanTarget;
+                    existing.type = cleanType;
+                    existing.useProxy = cleanProxy;
+                    finalId = existing.id;
+                }
+                else
+                {
+                    finalId = "custom_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                    _config.monitorProfiles.Add(new MonitorTargetProfile
+                    {
+                        id = finalId,
+                        name = cleanName,
+                        type = cleanType,
+                        target = cleanTarget,
+                        useProxy = cleanProxy
+                    });
+                }
+
+                if (activateNow)
+                {
+                    _config.activeProfileId = finalId;
+                    _alertWindow.Clear();
+                    _wasInAlertState = false;
+                    _consecutiveFailures = 0;
+                    _downSince = DateTime.MinValue;
+                    _isRetrying = false;
+                    _probes.Remove("activeTarget");
+                    _overallStatus = "checking";
+                    Interlocked.Increment(ref _profileGeneration);
+                }
+                SanitizeConfig(_config);
+                SaveConfig();
+                updated = CloneConfig(_config);
+            }
+
+            AddEvent("info", "system", activateNow ? string.Format("已添加并切换目标：{0}", cleanName) : string.Format("已保存检测目标：{0}", cleanName),
+                string.Format("{0} ({1})", cleanTarget, cleanType.ToUpperInvariant()));
+            if (activateNow)
+            {
+                _manualCheckRequested = true;
+                _wakeSignal.Set();
+            }
+            var handler = ConfigChanged;
+            if (handler != null) { try { handler(updated); } catch { } }
+            return updated;
+        }
+
+        public MonitorConfig DeleteProfile(string profileId)
+        {
+            if (string.IsNullOrWhiteSpace(profileId) || profileId.Equals("gemini", StringComparison.OrdinalIgnoreCase))
+            {
+                return GetConfigSnapshot();
+            }
+            MonitorConfig updated;
+            bool switched = false;
+            lock (_stateLock)
+            {
+                if (_config.monitorProfiles != null)
+                {
+                    _config.monitorProfiles.RemoveAll(x => x != null && x.id.Equals(profileId.Trim(), StringComparison.OrdinalIgnoreCase));
+                }
+                if (_config.activeProfileId.Equals(profileId.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    _config.activeProfileId = "gemini";
+                    _alertWindow.Clear();
+                    _wasInAlertState = false;
+                    _consecutiveFailures = 0;
+                    switched = true;
+                }
+                SanitizeConfig(_config);
+                SaveConfig();
+                updated = CloneConfig(_config);
+            }
+            if (switched)
+            {
+                _manualCheckRequested = true;
+                _wakeSignal.Set();
+            }
+            var handler = ConfigChanged;
+            if (handler != null) { try { handler(updated); } catch { } }
+            return updated;
+        }
+
+        private static readonly string[] ValidPositionStates = new string[] { "top", "bottom", "left", "right", "float" };
+
+        private static Dictionary<string, RelativeOffset> SanitizeOffsetMap(Dictionary<string, RelativeOffset> map)
+        {
+            var clean = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+            if (map == null) return clean;
+            foreach (string key in ValidPositionStates)
+            {
+                foreach (var kv in map)
+                {
+                    if (kv.Key != null && kv.Key.Equals(key, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                    {
+                        int dx = Math.Max(-4000, Math.Min(4000, kv.Value.dx));
+                        int dy = Math.Max(-4000, Math.Min(4000, kv.Value.dy));
+                        clean[key] = new RelativeOffset { dx = dx, dy = dy };
+                        break;
+                    }
+                }
+            }
+            return clean;
+        }
+
+        private static Dictionary<string, RelativeOffset> ParseOffsetMapFromPatch(object rawObj)
+        {
+            var res = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+            var dict = rawObj as Dictionary<string, object>;
+            if (dict == null) return res;
+            foreach (var kv in dict)
+            {
+                if (kv.Key == null || kv.Value == null) continue;
+                string k = kv.Key.Trim().ToLowerInvariant();
+                if (!ValidPositionStates.Contains(k)) continue;
+                var entry = kv.Value as Dictionary<string, object>;
+                if (entry == null) continue;
+                if (!entry.ContainsKey("dx") || !entry.ContainsKey("dy") || entry["dx"] == null || entry["dy"] == null) continue;
+                string sdx = entry["dx"].ToString().Trim();
+                string sdy = entry["dy"].ToString().Trim();
+                if (string.IsNullOrEmpty(sdx) || string.IsNullOrEmpty(sdy)) continue;
+                int dx, dy;
+                if (int.TryParse(sdx, out dx) && int.TryParse(sdy, out dy))
+                {
+                    res[k] = new RelativeOffset
+                    {
+                        dx = Math.Max(-4000, Math.Min(4000, dx)),
+                        dy = Math.Max(-4000, Math.Min(4000, dy))
+                    };
+                }
+            }
+            return res;
+        }
+
+        public MonitorConfig SetBoxRelativeOffset(string box, string state, int dx, int dy)
+        {
+            string k = (state ?? "float").Trim().ToLowerInvariant();
+            if (!ValidPositionStates.Contains(k)) k = "float";
+            bool isDialog = string.Equals(box, "dialog", StringComparison.OrdinalIgnoreCase);
+
+            MonitorConfig updated;
+            lock (_stateLock)
+            {
+                var map = isDialog ? _config.petDialogOffsets : _config.petBubbleOffsets;
+                if (map == null)
+                {
+                    map = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+                    if (isDialog) _config.petDialogOffsets = map;
+                    else _config.petBubbleOffsets = map;
+                }
+                map[k] = new RelativeOffset
+                {
+                    dx = Math.Max(-4000, Math.Min(4000, dx)),
+                    dy = Math.Max(-4000, Math.Min(4000, dy))
+                };
+                SanitizeConfig(_config);
+                SaveConfig();
+                updated = CloneConfig(_config);
+            }
+            var handler = ConfigChanged;
+            if (handler != null) { try { handler(updated); } catch { } }
+            return updated;
+        }
+
+        public MonitorConfig ResetBoxPositions(string box, string state)
+        {
+            string b = (box ?? "all").Trim().ToLowerInvariant();
+            string s = (state ?? "all").Trim().ToLowerInvariant();
+
+            MonitorConfig updated;
+            lock (_stateLock)
+            {
+                if (b == "all" || b == "bubble")
+                {
+                    if (_config.petBubbleOffsets == null) _config.petBubbleOffsets = new Dictionary<string, RelativeOffset>();
+                    if (s == "all") _config.petBubbleOffsets.Clear();
+                    else _config.petBubbleOffsets.Remove(s);
+                }
+                if (b == "all" || b == "dialog")
+                {
+                    if (_config.petDialogOffsets == null) _config.petDialogOffsets = new Dictionary<string, RelativeOffset>();
+                    if (s == "all") _config.petDialogOffsets.Clear();
+                    else _config.petDialogOffsets.Remove(s);
+                }
+                SanitizeConfig(_config);
+                SaveConfig();
+                updated = CloneConfig(_config);
+            }
+            var handler = ConfigChanged;
+            if (handler != null) { try { handler(updated); } catch { } }
+            return updated;
+        }
+
+        public MonitorConfig ResetBoxPositions()
+        {
+            return ResetBoxPositions("all", "all");
         }
 
         public void Start()
@@ -864,11 +1233,18 @@ namespace GeminiNetWatch
             var metrics = GetSystemMetrics();
             lock (_stateLock)
             {
+                MonitorTargetProfile active = GetActiveProfile(_config);
                 int winCount = _alertWindow.Count;
                 int winOk = 0;
                 foreach (bool b in _alertWindow) { if (b) winOk++; }
                 int winFail = winCount - winOk;
                 double effectivePassRate = Math.Round((double)(_config.passRateWindow - winFail) * 100.0 / _config.passRateWindow, 1);
+
+                long activeMs = -1L;
+                if (_probes.ContainsKey("activeTarget") && _probes["activeTarget"].ok)
+                    activeMs = _probes["activeTarget"].latencyMs;
+                else if (active.type == "gemini" && _probes.ContainsKey("geminiApi") && _probes["geminiApi"].ok)
+                    activeMs = _probes["geminiApi"].latencyMs;
 
                 var d = new Dictionary<string, object>();
                 d["status"] = _paused ? "paused" : (_hasCompletedFirstCheck ? _overallStatus : "checking");
@@ -877,7 +1253,12 @@ namespace GeminiNetWatch
                 d["paused"] = _paused;
                 d["geminiAccessible"] = _geminiAccessible;
                 d["hasCompletedFirstCheck"] = _hasCompletedFirstCheck;
-                d["apiMs"] = (_probes.ContainsKey("geminiApi") && _probes["geminiApi"].ok) ? _probes["geminiApi"].latencyMs : -1L;
+                d["activeProfileId"] = active.id;
+                d["activeTargetName"] = active.name;
+                d["activeTargetAddress"] = active.target;
+                d["activeTargetType"] = active.type;
+                d["activeTargetMs"] = activeMs;
+                d["apiMs"] = activeMs;
                 d["webMs"] = (_probes.ContainsKey("geminiWeb") && _probes["geminiWeb"].ok) ? _probes["geminiWeb"].latencyMs : -1L;
                 d["pingMs"] = (_probes.ContainsKey("pingPrimary") && _probes["pingPrimary"].ok) ? _probes["pingPrimary"].latencyMs : -1L;
                 d["ip"] = _ipInfo.ip ?? "";
@@ -901,12 +1282,16 @@ namespace GeminiNetWatch
         {
             lock (_stateLock)
             {
+                MonitorTargetProfile active = GetActiveProfile(_config);
                 var d = new Dictionary<string, object>();
                 d["status"] = _paused ? "paused" : _overallStatus;
                 d["geminiAccessible"] = _geminiAccessible;
+                d["activeTargetName"] = active.name;
                 d["ip"] = _ipInfo.ip ?? "";
                 d["paused"] = _paused;
-                long apiMs = (_probes.ContainsKey("geminiApi") && _probes["geminiApi"].ok) ? _probes["geminiApi"].latencyMs : -1;
+                long apiMs = (_probes.ContainsKey("activeTarget") && _probes["activeTarget"].ok)
+                    ? _probes["activeTarget"].latencyMs
+                    : ((_probes.ContainsKey("geminiApi") && _probes["geminiApi"].ok) ? _probes["geminiApi"].latencyMs : -1);
                 d["apiMs"] = apiMs;
                 d["port"] = _actualPort;
                 return d;
@@ -1134,12 +1519,30 @@ namespace GeminiNetWatch
                 }
                 if (method == "POST" && path == "/api/wake-pet")
                 {
-                    var wakeHandler = WakePetRequested;
-                    if (wakeHandler != null)
+                    bool petAlive = false;
+                    var syncHandler = WakePetHandler;
+                    if (syncHandler != null)
                     {
-                        try { wakeHandler(); } catch { }
+                        try { petAlive = syncHandler(); } catch { petAlive = false; }
                     }
-                    WriteJson(stream, 200, new { ok = true, message = "已唤醒现有猫猫桌宠", port = _actualPort });
+                    else
+                    {
+                        var wakeHandler = WakePetRequested;
+                        if (wakeHandler != null)
+                        {
+                            try { wakeHandler(); petAlive = true; } catch { petAlive = false; }
+                        }
+                    }
+                    int pid = 0;
+                    try { pid = Process.GetCurrentProcess().Id; } catch { }
+                    WriteJson(stream, 200, new
+                    {
+                        ok = petAlive,
+                        petAlive = petAlive,
+                        pid = pid,
+                        port = _actualPort,
+                        message = petAlive ? "已唤醒现有猫猫桌宠" : "现有桌宠界面线程无响应"
+                    });
                     return;
                 }
                 if (method == "POST" && path == "/api/clear-history")
@@ -1160,6 +1563,75 @@ namespace GeminiNetWatch
                 {
                     var patch = CreateJson().Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(body) ? "{}" : body);
                     MonitorConfig updated = UpdateConfigPatch(patch, false);
+                    WriteJson(stream, 200, new { ok = true, config = updated });
+                    return;
+                }
+                if (method == "POST" && path == "/api/switch-profile")
+                {
+                    var req = CreateJson().Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                    string id = GetDictStr(req, "id");
+                    string target = GetDictStr(req, "target");
+                    MonitorConfig updated;
+                    if (!string.IsNullOrEmpty(target))
+                    {
+                        updated = AddOrUpdateProfile(id, GetDictStr(req, "name"), target, GetDictStr(req, "type"), GetDictStr(req, "useProxy"), true);
+                    }
+                    else
+                    {
+                        updated = SwitchProfile(id);
+                    }
+                    WriteJson(stream, 200, new { ok = true, config = updated });
+                    return;
+                }
+                if (method == "POST" && path == "/api/profiles")
+                {
+                    var req = CreateJson().Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                    string action = GetDictStr(req, "action").ToLowerInvariant();
+                    MonitorConfig updated;
+                    if (action == "delete")
+                    {
+                        updated = DeleteProfile(GetDictStr(req, "id"));
+                    }
+                    else if (action == "switch")
+                    {
+                        updated = SwitchProfile(GetDictStr(req, "id"));
+                    }
+                    else
+                    {
+                        bool activate = !req.ContainsKey("activate") || Convert.ToBoolean(req["activate"]);
+                        updated = AddOrUpdateProfile(GetDictStr(req, "id"), GetDictStr(req, "name"), GetDictStr(req, "target"), GetDictStr(req, "type"), GetDictStr(req, "useProxy"), activate);
+                    }
+                    WriteJson(stream, 200, new { ok = true, config = updated });
+                    return;
+                }
+                if (method == "POST" && path == "/api/reset-positions")
+                {
+                    var req = string.IsNullOrWhiteSpace(body)
+                        ? new Dictionary<string, object>()
+                        : CreateJson().Deserialize<Dictionary<string, object>>(body);
+                    string box = GetDictStr(req, "box");
+                    string stKey = GetDictStr(req, "state");
+                    MonitorConfig updated = ResetBoxPositions(string.IsNullOrEmpty(box) ? "all" : box, string.IsNullOrEmpty(stKey) ? "all" : stKey);
+                    WriteJson(stream, 200, new { ok = true, config = updated });
+                    return;
+                }
+                if (method == "POST" && path == "/api/box-offsets")
+                {
+                    var req = CreateJson().Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                    string box = GetDictStr(req, "box");
+                    string stKey = GetDictStr(req, "state");
+                    bool reset = req.ContainsKey("reset") && Convert.ToBoolean(req["reset"]);
+                    MonitorConfig updated;
+                    if (reset)
+                    {
+                        updated = ResetBoxPositions(string.IsNullOrEmpty(box) ? "bubble" : box, string.IsNullOrEmpty(stKey) ? "all" : stKey);
+                    }
+                    else
+                    {
+                        int dx = req.ContainsKey("dx") ? Convert.ToInt32(req["dx"]) : 0;
+                        int dy = req.ContainsKey("dy") ? Convert.ToInt32(req["dy"]) : 0;
+                        updated = SetBoxRelativeOffset(string.IsNullOrEmpty(box) ? "bubble" : box, string.IsNullOrEmpty(stKey) ? "float" : stKey, dx, dy);
+                    }
                     WriteJson(stream, 200, new { ok = true, config = updated });
                     return;
                 }
@@ -1213,6 +1685,9 @@ namespace GeminiNetWatch
             if (patch.TryGetValue("autoStartEnabled", out v)) cfg.autoStartEnabled = Convert.ToBoolean(v);
             if (patch.TryGetValue("petPosX", out v)) cfg.petPosX = Convert.ToInt32(v);
             if (patch.TryGetValue("petPosY", out v)) cfg.petPosY = Convert.ToInt32(v);
+            if (patch.TryGetValue("petBubbleOffsets", out v)) cfg.petBubbleOffsets = ParseOffsetMapFromPatch(v);
+            if (patch.TryGetValue("petDialogOffsets", out v)) cfg.petDialogOffsets = ParseOffsetMapFromPatch(v);
+            if (patch.TryGetValue("activeProfileId", out v) && v != null) cfg.activeProfileId = v.ToString().Trim();
         }
 
         private void HandleStaticRequest(NetworkStream stream, string path)
@@ -1378,7 +1853,12 @@ namespace GeminiNetWatch
                         AddEvent("info", "system", "检测到代理配置发生变化", string.IsNullOrEmpty(proxy.EffectiveProxy) ? "已切换为直连 / TUN 模式" : ("当前代理: " + proxy.EffectiveProxy));
                     }
 
-                    // Run all probes in parallel so one slow timeout doesn't delay the rest
+                    // Run probes in parallel according to active target profile
+                    long cycleGen = Interlocked.Read(ref _profileGeneration);
+                    MonitorTargetProfile active = GetActiveProfile(cfg);
+                    bool isGeminiMode = (active.type == "gemini");
+
+                    ProbeResult activeRes = null;
                     ProbeResult apiRes = null;
                     ProbeResult webRes = null;
                     ProbeResult googleRes = null;
@@ -1389,31 +1869,77 @@ namespace GeminiNetWatch
 
                     lock (_stateLock) { _networkInfo = netInfo; }
 
-                    // Refresh public IP asynchronously so slow IP providers never delay Gemini down alerts
+                    // Refresh public IP asynchronously so slow IP providers never delay alerts
                     if (shouldRefreshIp)
                     {
                         StartAsyncIpRefresh(proxy, netInfo, cfg);
                     }
 
                     var threads = new List<Thread>();
-                    threads.Add(StartWorker(() => { apiRes = ProbeHttps("geminiApi", "Gemini API", cfg.geminiApiUrl, proxy, cfg.timeoutMs, true); }));
-                    threads.Add(StartWorker(() => { webRes = ProbeHttps("geminiWeb", "Gemini Web", cfg.geminiWebUrl, proxy, cfg.timeoutMs, false); }));
-                    threads.Add(StartWorker(() => { googleRes = ProbeHttps("google204", "Google 连通性", cfg.googleCheckUrl, proxy, cfg.timeoutMs, false); }));
-                    threads.Add(StartWorker(() => { ping1Res = ProbeIcmp("pingPrimary", "主 Ping 节点", cfg.pingHost, cfg.timeoutMs); }));
-                    threads.Add(StartWorker(() => { ping2Res = ProbeIcmp("pingSecondary", "备 Ping 节点", cfg.secondaryPingHost, cfg.timeoutMs); }));
+                    if (isGeminiMode)
+                    {
+                        threads.Add(StartWorker(() => { apiRes = ProbeHttps("geminiApi", "Gemini API", cfg.geminiApiUrl, proxy, cfg.timeoutMs, true); }));
+                        threads.Add(StartWorker(() => { webRes = ProbeHttps("geminiWeb", "Gemini Web", cfg.geminiWebUrl, proxy, cfg.timeoutMs, false); }));
+                        threads.Add(StartWorker(() => { googleRes = ProbeHttps("google204", "Google 连通性", cfg.googleCheckUrl, proxy, cfg.timeoutMs, false); }));
+                        threads.Add(StartWorker(() => { ping1Res = ProbeIcmp("pingPrimary", "主 Ping 节点", cfg.pingHost, Math.Min(cfg.timeoutMs, 3500)); }));
+                        threads.Add(StartWorker(() => { ping2Res = ProbeIcmp("pingSecondary", "备 Ping 节点", cfg.secondaryPingHost, Math.Min(cfg.timeoutMs, 3500)); }));
+                    }
+                    else
+                    {
+                        threads.Add(StartWorker(() =>
+                        {
+                            if (active.type == "icmp")
+                                activeRes = ProbeIcmp("activeTarget", active.name, active.target, cfg.timeoutMs);
+                            else if (active.type == "tcp")
+                                activeRes = ProbeTcp("activeTarget", active.name, active.target, cfg.timeoutMs);
+                            else
+                            {
+                                ProxyResolution effProxy = (active.useProxy == "direct")
+                                    ? new ProxyResolution { WebProxy = null, EffectiveProxy = "", Source = "direct" }
+                                    : proxy;
+                                activeRes = ProbeHttps("activeTarget", active.name, active.target, effProxy, cfg.timeoutMs, false);
+                            }
+                        }));
+                        // Fast non-blocking reference pings capped at 1500ms so custom IP switches feel instant
+                        int refPingTimeout = Math.Min(cfg.timeoutMs, 1500);
+                        threads.Add(StartWorker(() => { ping1Res = ProbeIcmp("pingPrimary", "主 Ping 节点", cfg.pingHost, refPingTimeout); }));
+                        threads.Add(StartWorker(() => { ping2Res = ProbeIcmp("pingSecondary", "备 Ping 节点", cfg.secondaryPingHost, refPingTimeout); }));
+                    }
 
                     foreach (var t in threads) t.Join();
 
-                    // Evaluate Gemini accessibility according to configured rule
-                    bool apiAccessible = apiRes.ok;
-                    bool webAccessible = webRes.ok && !webRes.regionBlocked;
+                    // Discard stale probe results if user switched target profile mid-flight
+                    if (Interlocked.Read(ref _profileGeneration) != cycleGen)
+                    {
+                        return;
+                    }
+
+                    // Evaluate primary target accessibility
                     bool geminiOk;
-                    if (cfg.geminiRule == "both")
-                        geminiOk = apiAccessible && webAccessible;
-                    else if (cfg.geminiRule == "any")
-                        geminiOk = apiAccessible || webAccessible;
+                    bool webAccessible = true;
+                    bool regionBlocked = false;
+                    long primaryMs = -1;
+                    string targetLabel = active.name;
+
+                    if (isGeminiMode)
+                    {
+                        activeRes = apiRes;
+                        bool apiAccessible = apiRes.ok;
+                        webAccessible = webRes.ok && !webRes.regionBlocked;
+                        regionBlocked = webRes.regionBlocked;
+                        if (cfg.geminiRule == "both")
+                            geminiOk = apiAccessible && webAccessible;
+                        else if (cfg.geminiRule == "any")
+                            geminiOk = apiAccessible || webAccessible;
+                        else
+                            geminiOk = apiAccessible;
+                        primaryMs = apiRes.ok ? apiRes.latencyMs : -1;
+                    }
                     else
-                        geminiOk = apiAccessible;
+                    {
+                        geminiOk = (activeRes != null && activeRes.ok);
+                        primaryMs = (activeRes != null && activeRes.ok) ? activeRes.latencyMs : -1;
+                    }
 
                     bool prevAccessible;
                     bool wasFirst;
@@ -1447,9 +1973,13 @@ namespace GeminiNetWatch
                     {
                         _hasCompletedFirstCheck = true;
                         _lastCheckAt = now;
-                        _probes["geminiApi"] = apiRes;
-                        _probes["geminiWeb"] = webRes;
-                        _probes["google204"] = googleRes;
+                        if (activeRes != null) _probes["activeTarget"] = activeRes;
+                        if (isGeminiMode)
+                        {
+                            _probes["geminiApi"] = apiRes;
+                            _probes["geminiWeb"] = webRes;
+                            _probes["google204"] = googleRes;
+                        }
                         _probes["pingPrimary"] = ping1Res;
                         _probes["pingSecondary"] = ping2Res;
 
@@ -1501,14 +2031,16 @@ namespace GeminiNetWatch
 
                         if (geminiOk)
                         {
-                            overall = (!webAccessible || !googleRes.ok || webRes.regionBlocked) ? "degraded" : "ok";
+                            if (isGeminiMode)
+                                overall = (!webAccessible || !googleRes.ok || webRes.regionBlocked) ? "degraded" : "ok";
+                            else
+                                overall = "ok";
                         }
                         else
                         {
                             bool breachedThreshold = (cfg.minPassRatePercent > 0) && (effectivePassRate < cfg.minPassRatePercent);
                             if (_wasInAlertState)
                             {
-                                // Already alerted; keep down status & fast retry without repeating alerts
                                 overall = "down";
                             }
                             else if (breachedThreshold && _consecutiveFailures >= cfg.failureThreshold)
@@ -1525,7 +2057,6 @@ namespace GeminiNetWatch
                             }
                             else
                             {
-                                // Minor fluctuation above pass-rate threshold: show warning & retry fast without popping up an alert
                                 overall = "degraded";
                                 isFluctuatingOnly = true;
                             }
@@ -1534,20 +2065,31 @@ namespace GeminiNetWatch
                         _geminiAccessible = geminiOk;
                         _overallStatus = overall;
 
+                        string failReasonText = isGeminiMode
+                            ? BuildFailureReason(apiRes, webRes, googleRes, cfg)
+                            : string.Format("{0} ({1}): {2}", active.name, active.target, (activeRes != null && !string.IsNullOrEmpty(activeRes.error)) ? activeRes.error : "目标不可达");
+
                         string summary;
                         if (geminiOk)
                         {
-                            summary = webRes.regionBlocked
-                                ? string.Format("API 可达 ({0}ms)，但 Web 提示地区受限", apiRes.latencyMs)
-                                : string.Format("Gemini 正常 · API {0}ms · Web {1}ms", apiRes.latencyMs, webRes.ok ? webRes.latencyMs.ToString() : "异常");
+                            if (isGeminiMode)
+                            {
+                                summary = regionBlocked
+                                    ? string.Format("API 可达 ({0}ms)，但 Web 提示地区受限", apiRes.latencyMs)
+                                    : string.Format("Gemini 正常 · API {0}ms · Web {1}ms", apiRes.latencyMs, webRes.ok ? webRes.latencyMs.ToString() : "异常");
+                            }
+                            else
+                            {
+                                summary = string.Format("{0} 正常 · {1}ms ({2})", active.name, primaryMs, active.target);
+                            }
                         }
                         else if (isFluctuatingOnly)
                         {
-                            summary = string.Format("轻微波动 (近期通过率 {0}% >= 门槛 {1}%) · {2}", effectivePassRate, cfg.minPassRatePercent, BuildFailureReason(apiRes, webRes, googleRes, cfg));
+                            summary = string.Format("轻微波动 (近期通过率 {0}% >= 门槛 {1}%) · {2}", effectivePassRate, cfg.minPassRatePercent, failReasonText);
                         }
                         else
                         {
-                            summary = BuildFailureReason(apiRes, webRes, googleRes, cfg);
+                            summary = failReasonText;
                         }
 
                         _history.Add(new HistoryPoint
@@ -1555,15 +2097,16 @@ namespace GeminiNetWatch
                             t = nowStr,
                             ts = ToUnixMs(now),
                             geminiOk = geminiOk,
-                            apiOk = apiRes.ok,
-                            webOk = webAccessible,
-                            googleOk = googleRes.ok,
+                            apiOk = isGeminiMode ? apiRes.ok : geminiOk,
+                            webOk = isGeminiMode ? webAccessible : true,
+                            googleOk = isGeminiMode ? googleRes.ok : true,
                             pingOk = ping1Res.ok,
-                            apiMs = apiRes.ok ? apiRes.latencyMs : -1,
-                            webMs = webRes.ok ? webRes.latencyMs : -1,
-                            googleMs = googleRes.ok ? googleRes.latencyMs : -1,
+                            apiMs = primaryMs,
+                            webMs = (isGeminiMode && webRes.ok) ? webRes.latencyMs : -1,
+                            googleMs = (isGeminiMode && googleRes.ok) ? googleRes.latencyMs : -1,
                             pingMs = ping1Res.ok ? ping1Res.latencyMs : -1,
                             ip = _ipInfo.ip ?? "",
+                            targetName = active.name,
                             summary = summary
                         });
                         if (_history.Count > MaxHistory)
@@ -1572,27 +2115,29 @@ namespace GeminiNetWatch
                         }
                     }
 
-                    // Write probe log
+                    // Write probe log & trigger cat alerts dynamically for active target
                     if (!geminiOk)
                     {
-                        string reason = BuildFailureReason(apiRes, webRes, googleRes, cfg);
+                        string reason = isGeminiMode
+                            ? BuildFailureReason(apiRes, webRes, googleRes, cfg)
+                            : string.Format("{0} ({1}): {2}", active.name, active.target, (activeRes != null && !string.IsNullOrEmpty(activeRes.error)) ? activeRes.error : "目标不可达");
                         if (isFluctuatingOnly)
                         {
                             AddEvent("warn", "probe",
-                                string.Format("轻微波动未触发告警 (近期通过率 {0}% >= {1}%，跟随超时 {2}ms 重试)", effectivePassRate, cfg.minPassRatePercent, cfg.timeoutMs),
+                                string.Format("[{0}] 轻微波动未触发告警 (近期通过率 {1}% >= {2}%，跟随超时 {3}ms 重试)", targetLabel, effectivePassRate, cfg.minPassRatePercent, cfg.timeoutMs),
                                 reason);
                         }
                         else
                         {
                             string probeMsg = triggerDownAlert
-                                ? string.Format("Gemini 无法访问 (近期通过率 {0}% < {1}%，跟随超时 {2}ms 自动重试)", effectivePassRate, cfg.minPassRatePercent, cfg.timeoutMs)
-                                : string.Format("重试仍不可达 (第 {0} 次连续失败，跟随超时 {1}ms 继续重试，不重复告警)", consecFailsSnapshot, cfg.timeoutMs);
+                                ? string.Format("{0} 无法访问 (近期通过率 {1}% < {2}%，跟随超时 {3}ms 自动重试)", targetLabel, effectivePassRate, cfg.minPassRatePercent, cfg.timeoutMs)
+                                : string.Format("[{0}] 重试仍不可达 (第 {1} 次连续失败，跟随超时 {2}ms 继续重试)", targetLabel, consecFailsSnapshot, cfg.timeoutMs);
                             AddEvent("error", "probe", probeMsg, reason);
 
                             if (triggerDownAlert)
                             {
                                 string ipStr = string.IsNullOrEmpty(_ipInfo.ip) ? "未知" : _ipInfo.ip;
-                                string alertTitle = "⚠️ Gemini 无法访问！请检查网络环境";
+                                string alertTitle = string.Format("⚠️ {0} 无法访问！请检查网络环境", targetLabel);
                                 string alertMsg = string.Format("{0}\n近期通过率: {1}% (低于门槛 {2}%) | 出口 IP: {3} | 代理: {4}\n将跟随超时 ({5}ms) 持续重试，恢复后弹出通知。",
                                     reason, effectivePassRate, cfg.minPassRatePercent, ipStr,
                                     string.IsNullOrEmpty(netInfo.effectiveProxy) ? "直连/TUN" : netInfo.effectiveProxy, cfg.timeoutMs);
@@ -1604,15 +2149,15 @@ namespace GeminiNetWatch
                                     _notifySeq++;
                                 }
                                 EnqueueAlert("error", alertTitle, alertMsg, cfg.notifyMode, cfg.soundEnabled);
-                                AddEvent("alert", "alert", "已触发 Windows 系统告警提示（重试期间不再重复提醒）", reason);
+                                AddEvent("alert", "alert", "已触发猫猫哈气告警（重试期间不再重复提醒）", reason);
                             }
                         }
                     }
                     else if (triggerRecoveryAlert)
                     {
                         string ipStr = string.IsNullOrEmpty(_ipInfo.ip) ? "未知" : _ipInfo.ip;
-                        string recTitle = "✅ Gemini 已恢复访问";
-                        string recMsg = string.Format("中断约 {0} 秒后已恢复！Gemini API 延迟 {1}ms，当前出口 IP: {2}", downDurationSec, apiRes.latencyMs, ipStr);
+                        string recTitle = string.Format("✅ {0} 已恢复访问", targetLabel);
+                        string recMsg = string.Format("中断约 {0} 秒后已恢复！{1} 延迟 {2}ms，当前出口 IP: {3}", downDurationSec, targetLabel, primaryMs, ipStr);
                         lock (_stateLock)
                         {
                             _lastAlertMessage = recMsg;
@@ -1621,16 +2166,21 @@ namespace GeminiNetWatch
                             _notifySeq++;
                         }
                         EnqueueAlert("success", recTitle, recMsg, cfg.notifyMode, cfg.soundEnabled);
-                        AddEvent("ok", "alert", string.Format("Gemini 已恢复访问（中断 {0}s），已弹出恢复通知", downDurationSec), recMsg);
+                        AddEvent("ok", "alert", string.Format("{0} 已恢复访问（中断 {1}s），已弹出恢复通知", targetLabel, downDurationSec), recMsg);
                     }
-                    else if (webRes.regionBlocked)
+                    else if (isGeminiMode && regionBlocked)
                     {
                         AddEvent("warn", "probe", "Gemini Web 提示当前节点地区不支持", string.Format("API {0}ms · 当前 IP {1} ({2})", apiRes.latencyMs, _ipInfo.ip, _ipInfo.country));
                     }
-                    else
+                    else if (isGeminiMode)
                     {
                         AddEvent("ok", "probe", string.Format("检测通过 · API {0}ms · Ping {1}", apiRes.latencyMs, ping1Res.ok ? (ping1Res.latencyMs + "ms") : "超时"),
                             string.Format("Web: {0} · Google: {1}", webRes.ok ? (webRes.latencyMs + "ms") : webRes.error, googleRes.ok ? (googleRes.latencyMs + "ms") : googleRes.error));
+                    }
+                    else
+                    {
+                        AddEvent("ok", "probe", string.Format("[{0}] 检测通过 · {1}ms", targetLabel, primaryMs),
+                            string.Format("目标: {0} ({1}) · 备选 Ping: {2}", active.target, active.type.ToUpperInvariant(), ping1Res.ok ? (ping1Res.latencyMs + "ms") : "超时"));
                     }
                 }
                 catch (Exception ex)
@@ -2110,6 +2660,85 @@ namespace GeminiNetWatch
             }
         }
 
+        private ProbeResult ProbeTcp(string key, string name, string hostPort, int timeoutMs)
+        {
+            var res = new ProbeResult
+            {
+                key = key,
+                name = name,
+                target = hostPort,
+                type = "tcp",
+                checkedAt = DateTime.Now.ToString("HH:mm:ss")
+            };
+
+            string host = (hostPort ?? "").Trim();
+            int port = 443;
+            try
+            {
+                if (host.StartsWith("["))
+                {
+                    int close = host.IndexOf(']');
+                    if (close > 1)
+                    {
+                        string hPart = host.Substring(1, close - 1);
+                        if (close + 2 < host.Length && host[close + 1] == ':')
+                        {
+                            int.TryParse(host.Substring(close + 2), out port);
+                        }
+                        host = hPart;
+                    }
+                }
+                else
+                {
+                    int colon = host.LastIndexOf(':');
+                    if (colon > 0 && colon < host.Length - 1)
+                    {
+                        int p;
+                        if (int.TryParse(host.Substring(colon + 1), out p) && p >= 1 && p <= 65535)
+                        {
+                            port = p;
+                            host = host.Substring(0, colon);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect(host, port, null, null);
+                    bool connected = ar.AsyncWaitHandle.WaitOne(timeoutMs, false);
+                    if (!connected)
+                    {
+                        sw.Stop();
+                        res.ok = false;
+                        res.latencyMs = -1;
+                        res.statusText = "超时";
+                        res.error = string.Format("TCP 连接超时 (>{0}ms)", timeoutMs);
+                        return res;
+                    }
+                    client.EndConnect(ar);
+                    sw.Stop();
+                    res.ok = true;
+                    res.latencyMs = sw.ElapsedMilliseconds;
+                    res.statusText = string.Format("TCP {0} 可达", port);
+                    return res;
+                }
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                res.ok = false;
+                res.latencyMs = -1;
+                res.statusText = "连接失败";
+                res.error = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                return res;
+            }
+        }
+
         private ProbeResult ProbeIcmp(string key, string name, string host, int timeoutMs)
         {
             var res = new ProbeResult
@@ -2449,6 +3078,7 @@ namespace GeminiNetWatch
                     ? _config.passRateWindow
                     : (int)Math.Floor(_config.passRateWindow * (100.0 - _config.minPassRatePercent) / 100.0);
 
+                MonitorTargetProfile activeProf = GetActiveProfile(_config);
                 var d = new Dictionary<string, object>();
                 d["running"] = _running;
                 d["paused"] = _paused;
@@ -2461,6 +3091,8 @@ namespace GeminiNetWatch
                 d["nextCheckInMs"] = nextInMs;
                 d["overallStatus"] = _overallStatus;
                 d["geminiAccessible"] = _geminiAccessible;
+                d["activeProfile"] = activeProf;
+                d["petState"] = CurrentPetState ?? "float";
                 d["hasCompletedFirstCheck"] = _hasCompletedFirstCheck;
                 d["consecutiveFailures"] = _consecutiveFailures;
                 d["totalChecks"] = _totalChecks;
@@ -2543,8 +3175,37 @@ namespace GeminiNetWatch
                 petClickSoundEnabled = c.petClickSoundEnabled,
                 autoStartEnabled = c.autoStartEnabled,
                 petPosX = c.petPosX,
-                petPosY = c.petPosY
+                petPosY = c.petPosY,
+                petBubbleOffsets = CloneOffsetMap(c.petBubbleOffsets),
+                petDialogOffsets = CloneOffsetMap(c.petDialogOffsets),
+                activeProfileId = c.activeProfileId,
+                monitorProfiles = c.monitorProfiles != null
+                    ? c.monitorProfiles.Select(p => new MonitorTargetProfile
+                    {
+                        id = p.id,
+                        name = p.name,
+                        type = p.type,
+                        target = p.target,
+                        useProxy = p.useProxy
+                    }).ToList()
+                    : MonitorConfig.CreateDefaultProfiles()
             };
+        }
+
+        private static Dictionary<string, RelativeOffset> CloneOffsetMap(Dictionary<string, RelativeOffset> src)
+        {
+            var copy = new Dictionary<string, RelativeOffset>(StringComparer.OrdinalIgnoreCase);
+            if (src != null)
+            {
+                foreach (var kv in src)
+                {
+                    if (kv.Key != null && kv.Value != null)
+                    {
+                        copy[kv.Key] = new RelativeOffset { dx = kv.Value.dx, dy = kv.Value.dy };
+                    }
+                }
+            }
+            return copy;
         }
 
         private static long ToUnixMs(DateTime dt)
